@@ -106,8 +106,10 @@ async function tryKeys(keys, fn) {
       return { text: await fn(keys[i]), keyIndex: i };
     } catch (e) {
       lastError = e;
-      // Rotate only on rate-limit / quota / server errors; other errors stop here.
-      if (e.status !== 429 && e.status !== 503 && e.status !== 500) throw e;
+      // Rotate to the next key on key/quota/server problems. A 400/404
+      // means the request or model itself is wrong, so retrying more keys
+      // with the same request cannot help — stop here.
+      if (e.status === 400 || e.status === 404) throw e;
     }
   }
   throw lastError || new Error("No API keys configured");
@@ -156,9 +158,10 @@ app.post("/api/chat", async (req, res) => {
           result = { text: r.text, provider: cand.provider, model: cand.model, keyIndex: r.keyIndex };
           break;
         } catch (e) {
+          // Any failure in one model moves to the next one automatically:
+          // a wrong model name, a bad key, quota, or a provider outage
+          // must never stop the whole chain.
           lastError = e;
-          if (e.status !== 429 && e.status !== 503 && e.status !== 500) throw e;
-          // otherwise fall through to the next model
         }
       }
       if (!result) {
@@ -180,9 +183,14 @@ app.post("/api/chat", async (req, res) => {
     return res.status(400).json({ error: "موديل غير معروف" });
   } catch (e) {
     console.error("chat error", e.status || "", e.message);
-    res.status(e.status === 429 ? 429 : 500).json({
-      error: e.status === 429 ? "كل المفاتيح وصلت حد الاستخدام، حاول بعد قليل" : "تعذّر الوصول للذكاء الاصطناعي",
-    });
+    // Tell the client the real reason instead of one generic message,
+    // so a key / quota / model problem can be told apart and fixed.
+    let msg = "تعذّر الوصول للذكاء الاصطناعي";
+    let status = 500;
+    if (e.status === 429) { msg = "كل النماذج وصلت حد الاستخدام، حاول بعد قليل"; status = 429; }
+    else if (e.status === 401 || e.status === 403) { msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render"; }
+    else if (e.status === 404) { msg = "النموذج غير متاح حالياً من المزوّد"; }
+    res.status(status).json({ error: msg });
   }
 });
 

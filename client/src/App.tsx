@@ -5,6 +5,7 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   type User,
 } from "firebase/auth";
 import { auth, firebaseConfigured, googleProvider } from "./firebase";
@@ -27,6 +28,7 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState(true);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [personName, setPersonName] = useState("");
   const [authError, setAuthError] = useState("");
 
   useEffect(() => {
@@ -166,10 +168,23 @@ export default function App() {
     setAuthError("");
     try {
       if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
-      if (signup) await createUserWithEmailAndPassword(auth, email, password);
-      else await signInWithEmailAndPassword(auth, email, password);
+      if (signup) {
+        const cred = await createUserWithEmailAndPassword(auth, email, password);
+        if (personName.trim()) await updateProfile(cred.user, { displayName: personName.trim() });
+      } else await signInWithEmailAndPassword(auth, email, password);
     } catch (e: any) {
       setAuthError(e.message || "تعذّر تسجيل الدخول");
+    }
+  }
+
+  async function saveName() {
+    if (!user || !personName.trim()) return;
+    try {
+      await updateProfile(user, { displayName: personName.trim() });
+      setUser({ ...user, displayName: personName.trim() } as User);
+      setPersonName("");
+    } catch (e: any) {
+      setError(e.message || "تعذّر حفظ الاسم");
     }
   }
 
@@ -214,6 +229,7 @@ export default function App() {
               تسجيل الدخول بحساب Google
             </button>
             <div className="divider">أو</div>
+            <input type="text" placeholder="اسمك (يظهر فوق بدل الإيميل)" value={personName} onChange={(e) => setPersonName(e.target.value)} />
             <input type="email" placeholder="البريد الإلكتروني" value={email} onChange={(e) => setEmail(e.target.value)} />
             <input type="password" placeholder="كلمة المرور" value={password} onChange={(e) => setPassword(e.target.value)} />
             <button className="btn" style={{ width: "100%", marginTop: 4 }} onClick={() => emailLogin(false)}>دخول</button>
@@ -231,9 +247,18 @@ export default function App() {
     <div className="app">
       <header className="header">
         <strong>HAYYAN AI</strong>
-        <span>{user.email || user.displayName || "مستخدم"}</span>
+        <span>{user.displayName || "مستخدم"}</span>
         <button className="btn-ghost" onClick={() => auth && signOut(auth)}>تسجيل الخروج</button>
       </header>
+      {!user.displayName && (
+        <div className="panel" style={{ paddingBottom: 0 }}>
+          <div className="card" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <span>ما اسمك؟</span>
+            <input value={personName} onChange={(e) => setPersonName(e.target.value)} placeholder="اكتب اسمك هنا…" style={{ flex: 1, minWidth: 160, padding: 10, borderRadius: 10 }} />
+            <button className="btn" onClick={saveName}>حفظ الاسم</button>
+          </div>
+        </div>
+      )}
       <div className="tabs">
         {(["chat", "memory", "settings", "about"] as const).map((t) => (
           <button key={t} className={tab === t ? "btn" : "btn-ghost"} onClick={() => setTab(t)}>

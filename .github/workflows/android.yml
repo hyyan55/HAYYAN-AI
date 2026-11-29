@@ -88,6 +88,21 @@ jobs:
         working-directory: client
         run: npx cap sync android
 
+      # Native Google sign-in (Capacitor Firebase plugin) needs the
+      # Firebase config in android/app/, and a FIXED debug keystore so
+      # the debug APK always has the same SHA-1 that is registered in
+      # Firebase (a fresh runner key would break Google sign-in on
+      # every build). The debug keystore is a standard Android debug
+      # key (password "android") — not a secret.
+      - name: Place Firebase config and fixed debug keystore
+        run: |
+          if [ -f client/google-services.json ]; then
+            cp client/google-services.json client/android/app/google-services.json
+          else
+            echo "WARNING: client/google-services.json not present — native Google sign-in will not work"
+          fi
+          mkdir -p "$HOME/.android"
+          cp client/debug.keystore "$HOME/.android/debug.keystore"
       - name: Build debug APK
         working-directory: client/android
         run: ./gradlew assembleDebug --stacktrace

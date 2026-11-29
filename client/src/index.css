@@ -436,7 +436,7 @@ input, textarea, select { font-family: inherit; }
 .assistant-card .msg-actions { border-top: 1px solid #e6e9f0; margin-top: 10px; padding-top: 8px; }
 .assistant-card .action-btn { color: #5b6b8c; }
 .assistant-card .action-btn:hover { color: #101d35; }
-.msg.assistant { background: transparent; border: 0; padding: 0; max-width: 100%; font-size: 16px; color: #1a2b4a; }
+.msg.assistant { background: transparent; border: 0; padding: 0; max-width: 100%; font-size: 17px; line-height: 1.9; color: #1a2b4a; }
 .msg.assistant.thinking { display: flex; gap: 5px; align-items: center; padding-top: 10px; }
 .msg.assistant.thinking .dot { width: 7px; height: 7px; border-radius: 50%; background: #2878e8; animation: think 1.2s ease-in-out infinite; }
 .msg.assistant.thinking .dot:nth-child(2) { animation-delay: 0.15s; }
@@ -452,7 +452,7 @@ input, textarea, select { font-family: inherit; }
 .msg.assistant pre code { background: transparent; border: 0; padding: 0; font-size: 13px; }
 .msg.assistant ul, .msg.assistant ol { margin: 6px 0 12px; padding-inline-start: 22px; }
 .msg.assistant li { margin-bottom: 6px; }
-.msg.assistant h3, .msg.assistant h4, .msg.assistant h5 { margin: 14px 0 6px; font-size: 16px; font-weight: 800; color: #101d35; }
+.msg.assistant h3, .msg.assistant h4, .msg.assistant h5 { margin: 14px 0 6px; font-size: 18px; font-weight: 800; color: #101d35; }
 .msg.assistant hr { border: 0; border-top: 1px solid #e6e9f0; margin: 14px 0; }
 /* ---------- Message images ---------- */
 .msg-img {

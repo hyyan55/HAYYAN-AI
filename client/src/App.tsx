@@ -912,7 +912,11 @@ export default function App() {
             </div>
           )}
           <div className="messages" ref={messagesRef}>
-            {!active && (
+            {/* The greeting shows whenever there is nothing to read yet —
+               not only when no chat exists. A brand-new chat (created by
+               "دردشة جديدة") has zero messages, so without this the
+               screen was blank white until the first message arrived. */}
+            {(!active || active.messages.length === 0) && (
               <div className="empty-chat">
                 <div className="empty-mark-blink">
                   <img src="/hayyan-ai-chat-icon.png" className="empty-mark-img" alt="HAYYAN AI" />

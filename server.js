@@ -35,12 +35,15 @@ const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
 const GROK_KEYS = keysFromEnv("GROK_API_KEY");
 
 const GEMINI_MODELS = {
-  "gemini-2.5-flash": "gemini-2.5-flash",
-  "gemini-2.5-pro": "gemini-2.5-pro",
+  // 2.5 models are restricted to projects that used them before Sep 2026;
+  // new keys get 404 "no longer available to new users". Current models:
+  "gemini-3.8-flash": "gemini-3.8-flash",
+  "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
 };
 const GROK_MODELS = {
-  "grok-4": "grok-4",
-  "grok-3": "grok-3",
+  // grok-3 / grok-4 were retired from the API on 2026-05-15. Current:
+  "grok-4.7": "grok-4.7",
+  "grok-4.3": "grok-4.3",
 };
 
 const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطناعي خاص.
@@ -66,8 +69,12 @@ async function callGemini(key, model, messages) {
     }),
   });
   if (!res.ok) {
+    // Keep the provider's own error text (truncated) so the next failure
+    // can be diagnosed from the logs instead of guessing from the status.
+    const body = await res.text().catch(() => "");
     const err = new Error(`Gemini ${res.status}`);
     err.status = res.status;
+    err.detail = body.slice(0, 300);
     throw err;
   }
   const data = await res.json();
@@ -91,8 +98,10 @@ async function callGrok(key, model, messages) {
     }),
   });
   if (!res.ok) {
+    const body = await res.text().catch(() => "");
     const err = new Error(`Grok ${res.status}`);
     err.status = res.status;
+    err.detail = body.slice(0, 300);
     throw err;
   }
   const data = await res.json();
@@ -143,10 +152,10 @@ app.post("/api/chat", async (req, res) => {
     // the same request (and the user's memory, sent by the client), so
     // they understand the person together instead of in isolation.
     const AUTO_ORDER = [
-      { model: "gemini-2.5-flash", provider: "gemini" },
-      { model: "gemini-2.5-pro", provider: "gemini" },
-      { model: "grok-4", provider: "grok" },
-      { model: "grok-3", provider: "grok" },
+      { model: "gemini-3.8-flash", provider: "gemini" },
+      { model: "gemini-3.5-flash-lite", provider: "gemini" },
+      { model: "grok-4.7", provider: "grok" },
+      { model: "grok-4.3", provider: "grok" },
     ];
     if (model === "auto" || !model) {
       let lastError = null;
@@ -182,7 +191,7 @@ app.post("/api/chat", async (req, res) => {
     }
     return res.status(400).json({ error: "موديل غير معروف" });
   } catch (e) {
-    console.error("chat error", e.status || "", e.message);
+    console.error("chat error", e.status || "", e.message, e.detail || "");
     // Tell the client the real reason instead of one generic message,
     // so a key / quota / model problem can be told apart and fixed.
     let msg = "تعذّر الوصول للذكاء الاصطناعي";

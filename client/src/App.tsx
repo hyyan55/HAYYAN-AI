@@ -32,11 +32,14 @@ function arrayBufferToBase64(buf: ArrayBuffer) {
   return btoa(bin);
 }
 
-// Is this message asking for an image (Nano Banana)? Generation verbs
-// only — a bare «صورة» does not trigger it, so talking about a photo
-// never turns into an image request by accident.
+// Is this message asking for an image? Generation/delivery verbs +
+// «صورة/صوره/صور», or a bare «صورة …» at the start of the message
+// («صورة جبل»، «صورة لجبل»). A bare «صورة» mid-sentence does NOT
+// trigger — «اشرح لي هذه الصورة» and «الصورة ما ظهرت» must reach the
+// chat, not the image generator. «صوره» with ه is the spelling Hayyan
+// actually types, so both spellings are matched.
 const IMAGE_REQUEST_RE =
-  /(ارسم|رسم|أنشئ صورة|انشئ صورة|إنشاء صورة|انشاء صورة|اعمل صورة|أعمل صورة|ولّد صورة|ولد صورة|صمّم صورة|صمم صورة|أنشئ لي صورة|ارسم لي|generate (an? )?image|create (an? )?image|draw( (a|an|me))?|make (me )?(an? )?image|paint( (a|an|me))?)/i;
+  /(ارسم|رسم|(أنشئ|انشئ|اعمل|أعمل|ولّد|ولد|صمّم|صمم|اعطني|أعطني|اعطيني|أعطيني|عطني|أريد|اريد|أبغى|ابغى|عايز|عايزة|هات|جيب|سوّي|سوي)\s+(لي\s+)?(صورة|صوره|صور|رسمة)|^(صورة|صوره|صور)\s+(ل|لـ|عن|من)?\s*\S|generate (an? )?(image|picture|photo)|create (an? )?(image|picture|photo)|draw( (a|an|me))?|make (me )?(an? )?(image|picture|photo)|paint( (a|an|me))?|give me (an? )?(image|picture|photo)|show me (an? )?(image|picture|photo)|i want (an? )?(image|picture|photo))/i;
 function isImageRequest(text: string) {
   return IMAGE_REQUEST_RE.test(text);
 }

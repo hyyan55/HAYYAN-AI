@@ -31,7 +31,9 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # Capacitor CLI 8 requires Node >= 22 (Node 20 fails with
+          # "[fatal] The Capacitor CLI requires NodeJS >=22.0.0")
+          node-version: 22
           cache: npm
           cache-dependency-path: client/package-lock.json
 

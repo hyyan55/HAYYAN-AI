@@ -466,6 +466,217 @@ async function extractPptxText(buffer) {
   return { text: parts.filter(Boolean).join("\n\n").trim(), slides: slideNames.length };
 }
 
+// ---------- Old binary PowerPoint (.ppt) ----------
+// No npm library reads binary .ppt text (officeparser covers .pptx
+// only), so this is a small hand-rolled reader: an OLE Compound File
+// Binary container holding a "PowerPoint Document" stream, which is a
+// flat list of records — containers (recVer 0xF) hold child records.
+// Slide text lives inside OfficeArt ClientTextbox (0xF00D) records
+// under Escher containers, so the walk recurses into EVERY container.
+// Text is collected from TextHeader (0x0FA0), TextChars (0x0FA1),
+// TextBytes (0x0FA2) and CString (0x0FBA, headers/footers) — but only
+// payloads that pass the looksLikeText gate, because run/property
+// data also sits in those record types and decodes as garbage.
+// Verified against real PowerPoint 97 files: LibreOffice-written
+// (Arabic + English, text boxes AND placeholders — text in 0x0FA0)
+// and Apache POI test files (headers/footers in 0x0FBA).
+// Fixtures: /tmp/hayyan-ai-probe/sample-{ar,en,ph}.ppt, poi-45537_Footer.ppt.
+function readCfbStream(buffer, wantedName) {
+  if (buffer.length < 512 || buffer.readUInt32LE(0) !== 0xe011cfd0 || buffer.readUInt32LE(4) !== 0xe11ab1a1) {
+    throw new Error("not an OLE compound file");
+  }
+  const sectorShift = buffer.readUInt16LE(30);
+  const sectorSize = 1 << sectorShift; // 512 or 4096
+  const miniSectorSize = 1 << buffer.readUInt16LE(32); // 64
+  const numFatSectors = buffer.readUInt32LE(44);
+  const firstDirSector = buffer.readUInt32LE(48);
+  const miniCutoff = buffer.readUInt32LE(56); // 4096
+  const firstMiniFatSector = buffer.readUInt32LE(60);
+  const numMiniFatSectors = buffer.readUInt32LE(64);
+  const firstDifatSector = buffer.readUInt32LE(68);
+  const numDifatSectors = buffer.readUInt32LE(72);
+  const sectorAt = (n) => 512 + n * sectorSize;
+
+  // DIFAT: first 109 entries live in the header, the rest in DIFAT sectors.
+  const fatSectors = [];
+  for (let i = 0; i < 109; i++) {
+    const v = buffer.readUInt32LE(76 + i * 4);
+    if (v === 0xffffffff) break;
+    fatSectors.push(v);
+  }
+  let difatSector = firstDifatSector;
+  for (let i = 0; i < numDifatSectors && difatSector !== 0xfffffffe; i++) {
+    const base = sectorAt(difatSector);
+    const entriesPerSector = sectorSize / 4 - 1;
+    for (let j = 0; j < entriesPerSector; j++) {
+      const v = buffer.readUInt32LE(base + j * 4);
+      if (v === 0xffffffff) break;
+      fatSectors.push(v);
+    }
+    difatSector = buffer.readUInt32LE(base + sectorSize - 4);
+  }
+  void numFatSectors;
+  void numMiniFatSectors;
+  // FAT: the concatenated contents of the FAT sectors.
+  const fat = [];
+  for (const s of fatSectors) {
+    const base = sectorAt(s);
+    for (let i = 0; i < sectorSize / 4; i++) fat.push(buffer.readUInt32LE(base + i * 4));
+  }
+  const chain = (start) => {
+    const out = [];
+    const seen = new Set();
+    let s = start;
+    while (s !== 0xfffffffe && s < 0xfffffffa && !seen.has(s) && fat[s] !== undefined) {
+      seen.add(s);
+      out.push(s);
+      s = fat[s];
+    }
+    return out;
+  };
+  const readChain = (start) => Buffer.concat(chain(start).map((s) => buffer.subarray(sectorAt(s), sectorAt(s) + sectorSize)));
+
+  // Directory entries are 128 bytes each.
+  const dirData = firstDirSector === 0xfffffffe ? Buffer.alloc(0) : readChain(firstDirSector);
+  const entries = [];
+  for (let off = 0; off + 128 <= dirData.length; off += 128) {
+    const nameLen = dirData.readUInt16LE(off + 64);
+    if (nameLen < 2) continue;
+    const name = dirData.subarray(off, off + Math.max(0, nameLen - 2)).toString("utf16le");
+    entries.push({
+      name,
+      type: dirData.readUInt8(off + 66),
+      startSector: dirData.readUInt32LE(off + 116),
+      size: dirData.readUInt32LE(off + 120) + dirData.readUInt32LE(off + 124) * 0x100000000,
+    });
+  }
+  const root = entries.find((e) => e.type === 5) || entries[0];
+  const wanted = entries.find((e) => e.type === 2 && e.name.toLowerCase() === wantedName.toLowerCase());
+  if (!wanted || !root) throw new Error("stream not found");
+  if (wanted.size >= miniCutoff) return readChain(wanted.startSector).subarray(0, wanted.size);
+  // Small stream: it lives in the mini-stream, addressed by the mini-FAT.
+  const miniFat = [];
+  for (const s of chain(firstMiniFatSector)) {
+    const base = sectorAt(s);
+    for (let i = 0; i < sectorSize / 4; i++) miniFat.push(buffer.readUInt32LE(base + i * 4));
+  }
+  const miniStream = readChain(root.startSector).subarray(0, root.size);
+  const out = [];
+  let s = wanted.startSector;
+  const seen = new Set();
+  while (s !== 0xfffffffe && s < 0xfffffffa && !seen.has(s) && miniFat[s] !== undefined) {
+    seen.add(s);
+    out.push(miniStream.subarray(s * miniSectorSize, s * miniSectorSize + miniSectorSize));
+    s = miniFat[s];
+  }
+  return Buffer.concat(out).subarray(0, wanted.size);
+}
+
+function decodePptBytes(bytes) {
+  // Single-byte text: Arabic runs use windows-1256, Latin runs
+  // windows-1252. Try 1256 first — if it yields Arabic letters, it is
+  // Arabic; otherwise fall back to 1252. Both decoders are in Node's
+  // built-in ICU, no dependency needed.
+  const as1256 = new TextDecoder("windows-1256").decode(bytes);
+  if (/[\u0600-\u06FF]/.test(as1256)) return as1256;
+  return new TextDecoder("windows-1252").decode(bytes);
+}
+
+function extractPptText(buffer) {
+  const doc = readCfbStream(buffer, "PowerPoint Document");
+  const texts = [];
+  let slides = 0;
+  const collectUtf16 = (payload) => {
+    const s = payload.toString("utf16le");
+    if (looksLikeText(s)) texts.push(s.replace(/\x00/g, "").trim());
+  };
+  const walk = (buf, start, end) => {
+    let off = start;
+    while (off + 8 <= end) {
+      const recVer = buf.readUInt16LE(off) & 0x000f;
+      const recType = buf.readUInt16LE(off + 2);
+      const recLen = buf.readUInt32LE(off + 4);
+      const payloadStart = off + 8;
+      const payloadEnd = Math.min(end, payloadStart + recLen);
+      const payload = buf.subarray(payloadStart, payloadEnd);
+      if (recType === 0x03ee) slides += 1; // RT_Slide container
+      if (recType === 0x0fa0 || recType === 0x0fa1) {
+        // TextHeader and TextChars: both UTF-16LE. LibreOffice writes
+        // the actual slide text in the TextHeader (0x0FA0); real
+        // PowerPoint writes it in TextChars (0x0FA1). The plausibility
+        // gate tells real text apart from run/property data that
+        // happens to sit in the other record.
+        collectUtf16(payload);
+      } else if (recType === 0x0fa2) {
+        // TextBytes: single-byte, charset by run.
+        const s = decodePptBytes(payload);
+        if (looksLikeText(s)) texts.push(s.replace(/\x00/g, "").trim());
+      } else if (recType === 0x0fba) {
+        // CString: header/footer strings, UTF-16LE. Some writers
+        // prefix a 4-byte character count.
+        let p = payload;
+        if (p.length >= 6 && p.readUInt32LE(0) * 2 === p.length - 4) p = p.subarray(4);
+        collectUtf16(p);
+      }
+      // Recurse into EVERY container, including OfficeArt (Escher):
+      // slide text lives inside ClientTextbox (0xF00D) under Escher
+      // containers, so skipping them loses the text entirely.
+      if (recVer === 0x0f) walk(buf, payloadStart, payloadEnd);
+      if (recLen < 0) break;
+      off = payloadStart + recLen;
+    }
+  };
+  walk(doc, 0, doc.length);
+  // Clean up: LibreOffice writes the slide master's placeholder
+  // prompts ("Click to edit Master title style", "Second level"…)
+  // and PowerPoint writes internal "___PPT10" markers as ordinary
+  // text — drop those lines so the AI only sees the deck's real
+  // content. \r is LibreOffice's paragraph separator in TextHeader.
+  const cleaned = texts
+    .filter((t) => t)
+    .join("\n")
+    .split(/\r\n|\r|\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^Click to edit /i.test(l) && !/^(First|Second|Third|Fourth|Fifth|Sixth|Seventh|Eighth|Ninth)( Outline)? Level$/i.test(l) && !/^___PPT\d+$/.test(l))
+    .join("\n")
+    .trim();
+  return {
+    text: cleaned,
+    slides: slides || undefined,
+  };
+}
+
+// A payload is real text only if, after stripping NULs, it is at least
+// 2 characters, has no C0 control characters (except tab, LF, CR),
+// and is at least 90% letters/digits/space/punctuation. Run and
+// property data decoded as text fails this at once — it is full of
+// small integers, which decode to control characters.
+function looksLikeText(s) {
+  const t = s.replace(/\x00/g, "");
+  if (t.length < 2) return false;
+  let good = 0;
+  for (const ch of t) {
+    const c = ch.codePointAt(0);
+    if (c === 0x09 || c === 0x0a || c === 0x0d || c === 0x20) {
+      good++;
+      continue;
+    }
+    if (c < 0x20 || c === 0x7f) return false;
+    if (
+      (c >= 0x21 && c <= 0x2fff) || // Latin, Greek, Cyrillic, Arabic, punctuation…
+      (c >= 0x3000 && c <= 0x9fff) || // CJK
+      (c >= 0xfb50 && c <= 0xfdff) || // Arabic presentation forms
+      (c >= 0xfe70 && c <= 0xfeff) || // Arabic presentation forms-B
+      (c >= 0x1f000 && c <= 0x1faff) // emoji
+    ) {
+      good++;
+    } else {
+      return false;
+    }
+  }
+  return good / t.length >= 0.9;
+}
+
 // ---------- Image generation (Nano Banana) ----------
 // "Nano Banana" is Google's image model gemini-2.5-flash-image. The
 // 2.5 family is restricted to pre-Sep-2026 projects, so if it 404s the
@@ -634,9 +845,11 @@ app.post("/api/chat", async (req, res) => {
 });
 
 // Read an uploaded document and return its text: the client sends the
-// file as base64 and the AI then answers from the returned text. PDF
-// and PowerPoint (.pptx) only; old binary .ppt and scanned image-only
-// PDFs are refused with a clear Arabic message instead of garbage.
+// file as base64 and the AI then answers from the returned text. PDF,
+// PowerPoint (.pptx) and old binary PowerPoint (.ppt) — the .ppt reader
+// is hand-rolled (OLE + record walk) because no npm library covers it.
+// Scanned image-only PDFs return empty text, answered with a clear
+// Arabic message instead of garbage.
 app.post("/api/extract", async (req, res) => {
   try {
     const uid = await verifyUid(req);
@@ -654,7 +867,7 @@ app.post("/api/extract", async (req, res) => {
     ) {
       out = await extractPptxText(buffer);
     } else if (lower.endsWith(".ppt")) {
-      return res.status(400).json({ error: "ملف PowerPoint القديم (.ppt) غير مدعوم — حوّله إلى .pptx من PowerPoint ثم أرفقه" });
+      out = extractPptText(buffer);
     } else {
       return res.status(400).json({ error: "نوع الملف غير مدعوم — أرفق PDF أو PowerPoint (.pptx)" });
     }

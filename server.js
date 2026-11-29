@@ -678,13 +678,27 @@ function looksLikeText(s) {
 }
 
 // ---------- Image generation (Nano Banana) ----------
-// "Nano Banana" is Google's image model gemini-2.5-flash-image. The
-// 2.5 family is restricted to pre-Sep-2026 projects, so if it 404s the
-// chain falls through to gemini-3.1-flash-image-preview (fast image
-// model). Keys rotate inside each model with the same tryKeys rules as
-// chat. With an attached image the same call becomes image-to-image
-// editing (the image is sent as an inlineData part before the prompt).
-const IMAGE_MODELS = ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"];
+// "Nano Banana" is Google's image model family. Current IDs (Nov 2026):
+// gemini-nano-banana-2.1 (current, GA Oct 6 2026), gemini-3.1-flash-lite-image
+// (Lite), gemini-3.1-flash-image (Nano Banana 2, deprecated but still
+// works), gemini-2.5-flash-image (original, shuts down Mar 15 2027).
+// DEAD IDs, never use again: gemini-3.1-flash-image-preview (shut down
+// Jun 25 2026) and gemini-2.0-flash-preview-image-generation (shut down
+// Nov 14 2025). All five share one generateContent request format, so
+// switching models is a one-line change. Keys rotate inside each model
+// with the same tryKeys rules as chat. With an attached image the same
+// call becomes image-to-image editing (the image is sent as an
+// inlineData part before the prompt).
+// HARD TRUTH (verified 2026-11-29 from Render logs + Google's own docs):
+// the Gemini API has NO free tier for image output on ANY of these
+// models — every image request on a project without billing returns
+// 429 RESOURCE_EXHAUSTED, even the very first one. The 8 keys do not
+// help: Google quotas are per PROJECT, not per key, and all 8 keys sit
+// in the same project. So a 429 here means "no free image tier", not
+// "you used up your allowance" — waiting does not fix it; only linking
+// billing to the Google Cloud project does (~$0.034 per 1K image,
+// $5 minimum prepay). The error message below says exactly that.
+const IMAGE_MODELS = ["gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image", "gemini-3.1-flash-image", "gemini-2.5-flash-image"];
 
 async function callGeminiImage(key, model, prompt, imagePart) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
@@ -705,7 +719,10 @@ async function callGeminiImage(key, model, prompt, imagePart) {
     const body = await res.text().catch(() => "");
     const err = new Error(`Gemini image ${res.status}`);
     err.status = res.status;
-    err.detail = body.slice(0, 300);
+    // Keep the full error body (up to 1200 chars): the quotaId and the
+    // "limit: 0" part sit AFTER the message text, and a 300-char slice
+    // cut them off — which hid the real cause in the Render logs.
+    err.detail = body.slice(0, 1200);
     throw err;
   }
   const data = await res.json();
@@ -903,9 +920,18 @@ app.post("/api/image", async (req, res) => {
   } catch (e) {
     if (e.auth) return res.status(401).json({ error: e.message });
     console.error("image error", e.status || "", e.message, e.detail || "");
+    // A 429 on images is (almost) never a used-up daily allowance:
+    // the Gemini API has no free tier for image output, so a project
+    // without billing gets 429 on the very first image. Say so plainly
+    // instead of "try again later" — waiting fixes nothing. Only a
+    // per-minute burst (quotaId contains PerMinute) is worth a retry.
     let msg = "تعذّر إنشاء الصورة، حاول مرة أخرى";
-    if (e.status === 429) msg = "وصلنا حد إنشاء الصور، حاول بعد قليل";
-    else if (e.status === 401 || e.status === 403) msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render";
+    if (e.status === 429) {
+      const d = (e.detail || "").toLowerCase();
+      msg = d.includes("perminute")
+        ? "طلبات كثيرة في نفس الدقيقة — جرّب بعد دقيقة"
+        : "توليد الصور غير متاح على المفاتيح المجانية — Google لا توفّر توليد صور مجاني عبر الـ API، ويحتاج تفعيل الفوترة في مشروع Google Cloud (حوالي 0.034 دولار للصورة). الانتظار لن يحل المشكلة.";
+    } else if (e.status === 401 || e.status === 403) msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render";
     else if (e.status === 404) msg = "توليد الصور غير متاح حالياً من المزوّد";
     res.status(500).json({ error: msg });
   }

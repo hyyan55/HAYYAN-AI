@@ -205,21 +205,15 @@ export default function App() {
     }
   }
 
-  function exportChats() {
-    const blob = new Blob([JSON.stringify(chats, null, 2)], { type: "application/json" });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "hayyan-ai-chats.json";
-    a.click();
+  function deleteAllChats() {
+    if (confirm("حذف كل الدردشات؟ لا يمكن التراجع عن هذا.")) {
+      setChats([]);
+      setActiveId(null);
+    }
   }
 
-  async function importChats(file: File) {
-    try {
-      const data = JSON.parse(await file.text());
-      if (Array.isArray(data)) setChats(data);
-    } catch {
-      setError("ملف الاستيراد غير صالح");
-    }
+  function deleteMemory() {
+    if (confirm("حذف كل الذاكرة؟ لا يمكن التراجع عن هذا.")) setFacts([]);
   }
 
   // ---------- LOGIN SCREEN FIRST ----------
@@ -293,11 +287,6 @@ export default function App() {
         <button className="drawer-link" onClick={() => go("memory")}>الذاكرة</button>
         <button className="drawer-link" onClick={() => go("settings")}>الإعدادات</button>
         <button className="drawer-link" onClick={() => go("about")}>عن التطبيق</button>
-        <button className="drawer-link" onClick={exportChats}>تصدير الدردشات</button>
-        <label className="drawer-link">
-          استيراد الدردشات
-          <input type="file" accept="application/json" hidden onChange={(e) => e.target.files && importChats(e.target.files[0])} />
-        </label>
         <div className="drawer-footer">
           <span>{user.displayName || "مستخدم"}</span>
           <button className="btn-ghost" onClick={() => auth && signOut(auth)}>تسجيل الخروج</button>
@@ -342,41 +331,129 @@ export default function App() {
 
       {view === "memory" && (
         <main className="panel">
-          <div className="card">
-            <h3>الذاكرة</h3>
-            <label><input type="checkbox" checked={useMemory} onChange={(e) => setUseMemory(e.target.checked)} /> استخدام الذاكرة في الردود</label>
-            <p>الذاكرة طويلة المدى: حقائق عنك أنت وحدك يتذكرها التطبيق. كل شخص له ذاكرته الخاصة، ولا يرى أحد ذاكرة غيره.</p>
-            <input value={newFact} onChange={(e) => setNewFact(e.target.value)} placeholder="حقيقة جديدة عنك…" style={{ width: "70%", padding: 10, borderRadius: 10 }} />
-            <button className="btn" onClick={() => { if (newFact.trim()) { setFacts((f) => [...f, newFact.trim()]); setNewFact(""); } }}>إضافة</button>
-            {facts.map((f, i) => (
-              <div key={i} className="card">{f} <button className="btn-ghost" onClick={() => setFacts((p) => p.filter((_, j) => j !== i))}>حذف</button></div>
-            ))}
+          <div className="panel-inner">
+            <p className="settings-group-title">الذاكرة</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <span className="label">استخدام الذاكرة في الردود</span>
+                <input type="checkbox" checked={useMemory} onChange={(e) => setUseMemory(e.target.checked)} />
+              </div>
+            </div>
+            <p className="settings-note">الذاكرة حقائق عنك أنت وحدك يتذكرها التطبيق ويستخدمها في الردود. كل شخص له ذاكرته الخاصة، ولا يرى أحد ذاكرة غيره.</p>
+            <p className="settings-group-title">إضافة حقيقة جديدة</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <input type="text" value={newFact} onChange={(e) => setNewFact(e.target.value)} placeholder="مثال: أحب القهوة العربية…" />
+                <button className="btn" onClick={() => { if (newFact.trim()) { setFacts((f) => [...f, newFact.trim()]); setNewFact(""); } }}>إضافة</button>
+              </div>
+            </div>
+            {facts.length > 0 && (
+              <>
+                <p className="settings-group-title">ما يتذكره عنك ({facts.length})</p>
+                <div className="settings-group">
+                  {facts.map((f, i) => (
+                    <div key={i} className="settings-row">
+                      <span className="label">{f}</span>
+                      <button className="btn-ghost" onClick={() => setFacts((p) => p.filter((_, j) => j !== i))}>حذف</button>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
         </main>
       )}
 
       {view === "settings" && (
         <main className="panel">
-          <div className="card">
-            <h3>الإعدادات</h3>
-            <p>الاسم الظاهر: {user.displayName || "لم يُضبط بعد"}</p>
-            <p>خادم Render: {API_URL || "لم يُضبط — ضع VITE_API_URL في ملف .env"}</p>
-            <p>النموذج: تلقائي — الخادم يختار أفضل نموذج متاح وينتقل للذي بعده عند الحاجة، من غير ما تختار.</p>
-            <p>المفاتيح توضع كمتغيرات بيئة في لوحة Render فقط، ولا تظهر هنا أبداً.</p>
-            <p>Firebase: {firebaseConfigured ? "مُهيأ" : "لم تُضبط الإعدادات بعد — راجع README"}</p>
+          <div className="panel-inner">
+            <p className="settings-group-title">الملف الشخصي</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <span className="label">الاسم الظاهر</span>
+                <span className="value">{user.displayName || "لم يُضبط بعد"}</span>
+              </div>
+              <div className="settings-row">
+                <input type="text" value={personName} onChange={(e) => setPersonName(e.target.value)} placeholder="اكتب اسماً جديداً…" />
+                <button className="btn" onClick={saveName}>حفظ</button>
+              </div>
+              <div className="settings-row">
+                <span className="label">البريد الإلكتروني</span>
+                <span className="value">{user.email || "—"}</span>
+              </div>
+            </div>
+            <p className="settings-group-title">المحادثة</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <span className="label">استخدام الذاكرة في الردود</span>
+                <input type="checkbox" checked={useMemory} onChange={(e) => setUseMemory(e.target.checked)} />
+              </div>
+              <div className="settings-row">
+                <span className="label">الرد الذكي</span>
+                <span className="value">تلقائي</span>
+              </div>
+            </div>
+            <p className="settings-note">الرد الذكي تلقائي: التطبيق يختار أفضل إجابة متاحة وينتقل للبديل عند الحاجة، من غير ما تختار أي شيء.</p>
+            <p className="settings-group-title">البيانات</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <span className="label">عدد الدردشات</span>
+                <span className="value">{chats.length}</span>
+              </div>
+              <div className="settings-row">
+                <span className="label">حذف كل الدردشات</span>
+                <button className="btn-danger" onClick={deleteAllChats}>حذف الكل</button>
+              </div>
+              <div className="settings-row">
+                <span className="label">حذف الذاكرة</span>
+                <button className="btn-danger" onClick={deleteMemory}>حذف</button>
+              </div>
+            </div>
+            <p className="settings-group-title">الحساب</p>
+            <div className="settings-group">
+              <div className="settings-row">
+                <span className="label">تسجيل الخروج</span>
+                <button className="btn-ghost" onClick={() => auth && signOut(auth)}>خروج</button>
+              </div>
+            </div>
           </div>
         </main>
       )}
 
       {view === "about" && (
         <main className="panel">
-          <div className="card">
-            <h2>HAYYAN AI</h2>
-            <p>المطوّر: {DEVELOPER.name} (Hayyan Mohamed)</p>
-            <p>واتساب: <a href={DEVELOPER.whatsappUrl}>{DEVELOPER.whatsapp}</a></p>
-            <p>الموقع الشخصي: <a href={DEVELOPER.site}>{DEVELOPER.site}</a></p>
-            <p>{DEVELOPER.academyName}: <a href={DEVELOPER.academy}>{DEVELOPER.academy}</a></p>
-            <p>كل مستخدم له دردشاته وذاكرته الخاصة، ولا يرى أحد بيانات غيره.</p>
+          <div className="panel-inner">
+            <div className="about-hero">
+              <h2>HAYYAN AI</h2>
+              <div className="gold-line" />
+              <p>مساعدك الذكي الخاص — يفهمك، ويتذكرك، ويرد عليك.</p>
+            </div>
+            <div className="card">
+              <h3>ما هو HAYYAN AI؟</h3>
+              <p>تطبيق دردشة ذكاء اصطناعي خاص بك، تسأله أي شيء في أي وقت: شرح، كتابة، ترجمة، أفكار، أو نقاش مفتوح. يرد عليك بلغة واضحة، ويتذكر ما أخبرته عنه ليكون رده أقرب إليك في كل مرة.</p>
+            </div>
+            <div className="card">
+              <h3>المميزات</h3>
+              <ul className="feature-list">
+                <li><b>ذاكرة شخصية</b> — يتذكر ما تخبره به عنك، ويستخدمه في الردود.</li>
+                <li><b>رد ذكي تلقائي</b> — يختار أفضل إجابة متاحة من غير ما تختار أي شيء.</li>
+                <li><b>خصوصية كاملة</b> — كل شخص له دردشاته وذاكرته الخاصة، ولا يرى أحد بيانات غيره.</li>
+                <li><b>صور وملفات</b> — أرسل صورة أو ملفاً وناقشه معه.</li>
+                <li><b>سجل دردشات</b> — محادثاتك محفوظة، تبحث فيها وترجع إليها متى شئت.</li>
+              </ul>
+            </div>
+            <div className="card">
+              <h3>المطوّر</h3>
+              <p>{DEVELOPER.name} (Hayyan Mohamed)</p>
+              <p>واتساب: <a href={DEVELOPER.whatsappUrl}>{DEVELOPER.whatsapp}</a></p>
+              <p>الموقع الشخصي: <a href={DEVELOPER.site}>{DEVELOPER.site}</a></p>
+              <p>{DEVELOPER.academyName}: <a href={DEVELOPER.academy}>{DEVELOPER.academy}</a></p>
+            </div>
+            <div className="card">
+              <h3>الإصدار</h3>
+              <p>HAYYAN AI — الإصدار 1.0</p>
+              <p>محادثاتك وذاكرتك خاصة بك وحدك، ولا تُشارك مع أي شخص آخر.</p>
+            </div>
           </div>
         </main>
       )}

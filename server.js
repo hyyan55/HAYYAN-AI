@@ -131,7 +131,205 @@ async function tryKeys(keys, fn) {
   throw lastError || new Error("No API keys configured");
 }
 
+// Fast first, reasoning last: grok-4.7 always reasons and can take
+// minutes, so it is only the last resort, never the first try.
+const AUTO_ORDER = [
+  { model: "gemini-3.8-flash", provider: "gemini" },
+  { model: "gemini-3.5-flash-lite", provider: "gemini" },
+  { model: "grok-4.3", provider: "grok" },
+  { model: "grok-4.7", provider: "grok" },
+];
+
+// Parse a provider SSE response into JSON objects, one per "data:" event.
+async function* sseObjects(res) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const events = buffer.split("\n\n");
+    buffer = events.pop() || "";
+    for (const ev of events) {
+      for (const line of ev.split("\n")) {
+        if (!line.startsWith("data:")) continue;
+        const text = line.slice(5).trim();
+        if (!text || text === "[DONE]") continue;
+        try {
+          yield JSON.parse(text);
+        } catch {
+          // Ignore partial lines.
+        }
+      }
+    }
+  }
+}
+
+// Stream from Gemini: calls onToken for every text chunk. Throws before
+// the first token if the model/key fails, so the caller can fall through
+// to the next model. A model that sends nothing in 15s is abandoned.
+async function streamGemini(key, model, messages, onToken) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
+  const contents = messages.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: m.parts,
+  }));
+  const controller = new AbortController();
+  const firstTokenTimer = setTimeout(() => controller.abort(), 15000);
+  let gotToken = false;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
+        contents,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      const err = new Error(`Gemini ${res.status}`);
+      err.status = res.status;
+      err.detail = body.slice(0, 300);
+      throw err;
+    }
+    for await (const obj of sseObjects(res)) {
+      const text = obj.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+      if (text) {
+        if (!gotToken) {
+          gotToken = true;
+          clearTimeout(firstTokenTimer);
+        }
+        onToken(text);
+      }
+    }
+  } finally {
+    clearTimeout(firstTokenTimer);
+  }
+  if (!gotToken) throw new Error("Gemini sent no tokens");
+}
+
+// Stream from Grok (OpenAI-compatible SSE): delta.content per chunk.
+async function streamGrok(key, model, messages, onToken) {
+  const chat = messages.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
+  }));
+  const controller = new AbortController();
+  const firstTokenTimer = setTimeout(() => controller.abort(), 15000);
+  let gotToken = false;
+  try {
+    const res = await fetch("https://api.x.ai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model,
+        stream: true,
+        messages: [{ role: "system", content: DEVELOPER_SYSTEM_PROMPT }, ...chat],
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      const err = new Error(`Grok ${res.status}`);
+      err.status = res.status;
+      err.detail = body.slice(0, 300);
+      throw err;
+    }
+    for await (const obj of sseObjects(res)) {
+      const text = obj.choices?.[0]?.delta?.content || "";
+      if (text) {
+        if (!gotToken) {
+          gotToken = true;
+          clearTimeout(firstTokenTimer);
+        }
+        onToken(text);
+      }
+    }
+  } finally {
+    clearTimeout(firstTokenTimer);
+  }
+  if (!gotToken) throw new Error("Grok sent no tokens");
+}
+
+// Try the auto chain as a stream: the first model/key that produces a
+// token wins, and its tokens are forwarded immediately. If a stream dies
+// after some tokens were already sent, the partial reply is kept.
+async function streamAuto(messages, onToken) {
+  let lastError = null;
+  for (const cand of AUTO_ORDER) {
+    const keys = cand.provider === "gemini" ? GEMINI_KEYS : GROK_KEYS;
+    if (!keys.length) continue;
+    for (const key of keys.slice(0, 3)) {
+      let gotAny = false;
+      const forward = (t) => {
+        gotAny = true;
+        onToken(t);
+      };
+      try {
+        if (cand.provider === "gemini") await streamGemini(key, cand.model, messages, forward);
+        else await streamGrok(key, cand.model, messages, forward);
+        if (gotAny) return { provider: cand.provider, model: cand.model };
+        throw new Error("no tokens");
+      } catch (e) {
+        lastError = e;
+        if (gotAny) return { provider: cand.provider, model: cand.model };
+        if (e.status === 400 || e.status === 404) break;
+      }
+    }
+  }
+  throw lastError || new Error("No API keys configured");
+}
+
 app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
+
+// Streaming chat: the reply is sent word by word (SSE) so the user sees
+// the answer start in about a second instead of waiting for the whole
+// reply. Same auth and the same auto model chain as /api/chat.
+app.post("/api/chat-stream", async (req, res) => {
+  res.on("error", () => {});
+  try {
+    let uid = "anonymous";
+    const authHeader = req.headers.authorization || "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    if (admin.apps.length && token) {
+      const decoded = await admin.auth().verifyIdToken(token);
+      uid = decoded.uid;
+    } else if (admin.apps.length && !token) {
+      return res.status(401).json({ error: "سجّل الدخول أولاً" });
+    }
+    const { messages = [] } = req.body || {};
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: "لا توجد رسائل" });
+    }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    try {
+      const info = await streamAuto(messages, (t) => res.write(`data: ${JSON.stringify({ text: t })}\n\n`));
+      console.log("chat stream", info.provider, info.model, "uid", uid);
+      res.write(`data: ${JSON.stringify({ done: true, provider: info.provider, model: info.model })}\n\n`);
+    } catch (e) {
+      console.error("chat stream error", e.status || "", e.message, e.detail || "");
+      let msg = "تعذّر الوصول للذكاء الاصطناعي";
+      if (e.status === 429) msg = "كل النماذج وصلت حد الاستخدام، حاول بعد قليل";
+      else if (e.status === 401 || e.status === 403) msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render";
+      else if (e.status === 404) msg = "النموذج غير متاح حالياً من المزوّد";
+      res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+    }
+    res.end();
+  } catch (e) {
+    if (!res.headersSent) res.status(500).json({ error: "تعذّر الوصول للذكاء الاصطناعي" });
+    else res.end();
+  }
+});
 
 app.post("/api/chat", async (req, res) => {
   try {
@@ -158,14 +356,6 @@ app.post("/api/chat", async (req, res) => {
     // one has no keys or fails with a retryable error. The models share
     // the same request (and the user's memory, sent by the client), so
     // they understand the person together instead of in isolation.
-    const AUTO_ORDER = [
-      // Fast first, reasoning last: grok-4.7 always reasons and can take
-      // minutes, so it is only the last resort, never the first try.
-      { model: "gemini-3.8-flash", provider: "gemini" },
-      { model: "gemini-3.5-flash-lite", provider: "gemini" },
-      { model: "grok-4.3", provider: "grok" },
-      { model: "grok-4.7", provider: "grok" },
-    ];
     if (model === "auto" || !model) {
       let lastError = null;
       for (const cand of AUTO_ORDER) {

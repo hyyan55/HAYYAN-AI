@@ -156,17 +156,20 @@ export default function App() {
       ];
       // No model choice in the UI: the server picks automatically and
       // falls through to the next model when one fails or is exhausted.
-      // Retry once on a pure network failure (e.g. the server restarting
-      // for a deploy): the request never reached the server, so retrying
-      // is safe. Overall wait is capped at 90s with a clear message.
-      let res;
-      let lastFetchError = null;
+      // STREAMING: the reply appears word by word as it is generated,
+      // so the user sees the answer starting in about a second instead
+      // of waiting for the whole reply. Retry on a pure network failure
+      // (e.g. the server restarting for a deploy): the request never
+      // reached the server, so retrying is safe. Overall wait is capped
+      // at 90s with a clear message.
+      let res: Response | undefined;
+      let lastFetchError: any = null;
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 90000);
           try {
-            res = await fetch(`${API_URL}/api/chat`, {
+            res = await fetch(`${API_URL}/api/chat-stream`, {
               method: "POST",
               headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
               body: JSON.stringify({ model: "auto", messages: payloadMessages }),
@@ -174,6 +177,10 @@ export default function App() {
             });
           } finally {
             clearTimeout(timer);
+          }
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({} as any));
+            throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
           }
           lastFetchError = null;
           break;
@@ -184,10 +191,52 @@ export default function App() {
         }
       }
       if (!res) throw lastFetchError || new Error("تعذّر الوصول للخادم");
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
-      const reply: Msg = { role: "assistant", parts: [{ text: data.text }], text: data.text };
-      setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: [...history, reply] } : c)));
+      // Read the SSE stream and grow the reply on screen token by token.
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let replyText = "";
+      let started = false;
+      let finished = false;
+      const appendToken = (t: string) => {
+        replyText += t;
+        if (!started) {
+          started = true;
+          const reply: Msg = { role: "assistant", parts: [{ text: replyText }], text: replyText };
+          setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: [...history, reply] } : c)));
+        } else {
+          setChats((p) =>
+            p.map((c) =>
+              c.id === chat!.id
+                ? {
+                    ...c,
+                    messages: c.messages.map((m, i) =>
+                      i === c.messages.length - 1 && m.role === "assistant"
+                        ? { ...m, parts: [{ text: replyText }], text: replyText }
+                        : m,
+                    ),
+                  }
+                : c,
+            ),
+          );
+        }
+      };
+      while (!finished) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split("\n\n");
+        buffer = events.pop() || "";
+        for (const ev of events) {
+          const line = ev.split("\n").find((l) => l.startsWith("data:"));
+          if (!line) continue;
+          const payload = JSON.parse(line.slice(5).trim());
+          if (payload.error) throw new Error(payload.error);
+          if (payload.text) appendToken(payload.text);
+          if (payload.done) finished = true;
+        }
+      }
+      if (!started) throw new Error("تعذّر الوصول للذكاء الاصطناعي");
       if (useMemory && history.length === 2 && input.trim().length > 10) {
         setFacts((f) => (f.length < 20 ? f : f));
       }

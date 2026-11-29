@@ -1,1 +1,20 @@
-{"description":"HAYYAN AI — تطبيق شات ذكاء اصطناعي خاص، من تطوير حيان محمد","display":"standalone","icons":[{"sizes":"512x512","src":"/icon.svg","type":"image/svg+xml"}],"name":"HAYYAN AI","short_name":"HAYYAN AI","start_url":".","theme_color":"#0b1220"}
+{
+  "description": "HAYYAN AI — تطبيق شات ذكاء اصطناعي خاص، من تطوير حيان محمد",
+  "display": "standalone",
+  "icons": [
+    {
+      "sizes": "512x512",
+      "src": "/favicon.png",
+      "type": "image/png"
+    },
+    {
+      "sizes": "180x180",
+      "src": "/apple-touch-icon.png",
+      "type": "image/png"
+    }
+  ],
+  "name": "HAYYAN AI",
+  "short_name": "HAYYAN AI",
+  "start_url": ".",
+  "theme_color": "#0b1220"
+}

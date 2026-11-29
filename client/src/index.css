@@ -1,14 +1,15 @@
-/* HAYYAN AI — rich BOSLA identity, cohesive and strong:
-   deep navy #101D35, vivid blue #2878E8, gold #D5B45C for small
-   details only, white text. One font (Cairo) and one radius (14px)
-   everywhere, so the whole app reads as one design. */
+/* HAYYAN AI — professional AI-chat design (BOSLA identity, refined):
+   deep navy #0A1128 / #101D35, vivid blue #2878E8, gold #D5B45C for the
+   mark only. Cairo throughout, hairline borders, generous whitespace,
+   one clear type scale — the way big AI products look: calm, not loud. */
 * { box-sizing: border-box; }
 body {
   margin: 0;
   font-family: "Cairo", system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
   background: #0a1128;
-  color: #ffffff;
+  color: #eef3fb;
   overflow-x: hidden;
+  -webkit-font-smoothing: antialiased;
 }
 a { color: #7db4ff; }
 button { cursor: pointer; font-family: inherit; }
@@ -130,7 +131,7 @@ input, textarea, select { font-family: inherit; }
   background: #2c4a7d;
 }
 .login .developer { margin-top: 20px; font-size: 13px; color: #9db1d4; }
-/* ---------- Header: slim, 56px ---------- */
+/* ---------- Header: slim, 56px, hairline border ---------- */
 .header {
   flex: none;
   height: 56px;
@@ -138,20 +139,22 @@ input, textarea, select { font-family: inherit; }
   align-items: center;
   gap: 10px;
   padding: 0 12px;
-  background: #101d35;
-  border-bottom: 1px solid rgba(213, 180, 92, 0.4);
+  background: rgba(16, 29, 53, 0.85);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
-.header strong { font-family: "Cairo", sans-serif; letter-spacing: 2px; font-size: 18px; font-weight: 800; }
+.header strong { font-family: "Cairo", sans-serif; letter-spacing: 3px; font-size: 17px; font-weight: 800; }
 .hamburger {
-  background: #16264a;
-  color: #ffffff;
-  border: 1px solid #2c4a7d;
-  border-radius: 14px;
-  font-size: 18px;
+  background: transparent;
+  color: #dbe6f7;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  font-size: 17px;
   line-height: 1;
   padding: 8px 11px;
   flex: none;
 }
+.hamburger:hover { background: rgba(255, 255, 255, 0.06); }
 .brand { flex: 1; text-align: center; }
 .user-chip {
   max-width: 34vw;
@@ -177,7 +180,7 @@ input, textarea, select { font-family: inherit; }
   left: auto;
   width: min(300px, 84vw);
   background: #0d1b3e;
-  border-left: 1px solid rgba(213, 180, 92, 0.4);
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
   z-index: 50;
   display: flex;
   flex-direction: column;
@@ -260,50 +263,82 @@ input, textarea, select { font-family: inherit; }
 .name-prompt input { flex: 1; min-width: 150px; padding: 9px 12px; border-radius: 14px; border: 1px solid #2c4a7d; background: #0a1128; color: #ffffff; }
 /* ---------- Chat ---------- */
 .chat-main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; max-width: 720px; width: 100%; margin: 0 auto; }
-.msg-row { display: flex; gap: 10px; align-items: flex-start; }
+.messages { flex: 1; overflow-y: auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 26px; max-width: 760px; width: 100%; margin: 0 auto; }
+.msg-row { display: flex; gap: 10px; align-items: flex-start; animation: msg-in 0.25s ease; }
+@keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .msg-row.user { justify-content: flex-end; }
 .msg-row.assistant { justify-content: flex-start; }
 .avatar {
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: #16264a;
-  border: 1px solid #d5b45c;
+  background: linear-gradient(135deg, #1a2f5e, #101d35);
+  border: 1px solid rgba(213, 180, 92, 0.65);
   color: #d5b45c;
-  font-size: 17px;
+  font-size: 16px;
   font-weight: 800;
   margin-top: 2px;
 }
-.msg { max-width: 85%; padding: 11px 14px; border-radius: 14px; line-height: 1.8; font-size: 15px; font-weight: 600; }
-.msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; }
+.msg { max-width: 82%; padding: 10px 14px; border-radius: 20px; line-height: 1.85; font-size: 15px; font-weight: 500; }
+.msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; }
 /* Assistant replies are bubble-less, like professional AI chats: clean
    text with the avatar, Markdown rendered, links that really open. */
-.msg.assistant { background: transparent; border: 0; padding: 2px 2px 0; max-width: calc(100% - 42px); }
-.msg.assistant.thinking { color: #9db1d4; }
-.msg.assistant p { margin: 0 0 8px; }
+.msg.assistant { background: transparent; border: 0; padding: 2px 2px 0; max-width: calc(100% - 42px); font-size: 16px; color: #e8eef8; }
+.msg.assistant.thinking { display: flex; gap: 5px; align-items: center; padding-top: 10px; }
+.msg.assistant.thinking .dot { width: 7px; height: 7px; border-radius: 50%; background: #8ca3c7; animation: think 1.2s ease-in-out infinite; }
+.msg.assistant.thinking .dot:nth-child(2) { animation-delay: 0.15s; }
+.msg.assistant.thinking .dot:nth-child(3) { animation-delay: 0.3s; }
+@keyframes think { 0%, 60%, 100% { transform: translateY(0); opacity: 0.45; } 30% { transform: translateY(-4px); opacity: 1; } }
+.msg.assistant p { margin: 0 0 10px; }
 .msg.assistant p:last-child { margin-bottom: 0; }
-.msg.assistant strong { color: #ffffff; font-weight: 800; }
-.msg.assistant a { color: #7db4ff; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
-.msg.assistant a:hover { color: #a8ccff; }
-.msg.assistant code { background: #0a1128; border: 1px solid #2c4a7d; padding: 1px 7px; border-radius: 6px; font-size: 13px; font-weight: 700; }
-.msg.assistant pre { background: #0a1128; border: 1px solid #2c4a7d; border-radius: 14px; padding: 12px 14px; overflow-x: auto; direction: ltr; text-align: left; margin: 8px 0; }
+.msg.assistant strong { color: #ffffff; font-weight: 700; }
+.msg.assistant a { color: #8dbcff; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.msg.assistant a:hover { color: #b9d6ff; }
+.msg.assistant code { background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.1); padding: 1px 7px; border-radius: 6px; font-size: 13px; font-weight: 600; }
+.msg.assistant pre { background: #0d1b3e; border: 1px solid rgba(255, 255, 255, 0.1); border-radius: 12px; padding: 12px 14px; overflow-x: auto; direction: ltr; text-align: left; margin: 10px 0; }
 .msg.assistant pre code { background: transparent; border: 0; padding: 0; font-size: 13px; }
-.msg.assistant ul, .msg.assistant ol { margin: 4px 0 10px; padding-inline-start: 22px; }
+.msg.assistant ul, .msg.assistant ol { margin: 6px 0 12px; padding-inline-start: 22px; }
 .msg.assistant li { margin-bottom: 6px; }
-.msg.assistant h3, .msg.assistant h4, .msg.assistant h5 { margin: 12px 0 6px; font-size: 16px; font-weight: 800; color: #ffffff; }
-.msg.assistant hr { border: 0; border-top: 1px solid #2c4a7d; margin: 12px 0; }
+.msg.assistant h3, .msg.assistant h4, .msg.assistant h5 { margin: 14px 0 6px; font-size: 16px; font-weight: 800; color: #ffffff; }
+.msg.assistant hr { border: 0; border-top: 1px solid rgba(255, 255, 255, 0.1); margin: 14px 0; }
 .empty-chat { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; color: #dbe6f7; padding: 24px; }
-.empty-chat h2 { font-family: "Cairo", sans-serif; font-weight: 800; margin: 0 0 8px; color: #ffffff; font-size: 26px; }
-.empty-chat p { margin: 0; font-size: 15px; font-weight: 600; }
-.composer-wrap { flex: none; padding: 0 12px 12px; background: transparent; }
-.composer { display: flex; gap: 8px; padding: 6px 6px 6px 12px; border: 1px solid #2c4a7d; border-radius: 999px; background: #101d35; max-width: 720px; margin: 0 auto; align-items: center; }
-.composer:focus-within { border-color: #2878e8; }
-.composer textarea { flex: 1; padding: 9px 4px; border: 0; background: transparent; color: #ffffff; resize: none; font-size: 15px; font-weight: 600; line-height: 1.6; max-height: 120px; }
+.empty-mark {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #1a2f5e, #101d35);
+  border: 1px solid rgba(213, 180, 92, 0.7);
+  color: #d5b45c;
+  font-size: 30px;
+  font-weight: 800;
+  margin-bottom: 18px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+}
+.empty-chat h2 { font-family: "Cairo", sans-serif; font-weight: 800; margin: 0 0 6px; color: #ffffff; font-size: 24px; line-height: 1.5; }
+.empty-chat p { margin: 0 0 22px; font-size: 15px; font-weight: 500; color: #9db1d4; }
+.suggestions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; width: 100%; max-width: 480px; }
+.suggestions button {
+  padding: 12px 14px;
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #dbe6f7;
+  font-size: 14px;
+  font-weight: 600;
+  text-align: start;
+}
+.suggestions button:hover { background: rgba(40, 120, 232, 0.14); border-color: rgba(40, 120, 232, 0.5); }
+.composer-wrap { flex: none; padding: 0 12px calc(12px + env(safe-area-inset-bottom, 0px)); background: transparent; }
+.composer { display: flex; gap: 6px; padding: 6px 6px 6px 12px; border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 999px; background: #101d35; max-width: 760px; margin: 0 auto; align-items: flex-end; box-shadow: 0 10px 32px rgba(0, 0, 0, 0.35); }
+.composer:focus-within { border-color: #2878e8; box-shadow: 0 0 0 3px rgba(40, 120, 232, 0.22), 0 10px 32px rgba(0, 0, 0, 0.35); }
+.composer textarea { flex: 1; padding: 10px 4px; border: 0; background: transparent; color: #ffffff; resize: none; font-size: 15px; font-weight: 500; line-height: 1.6; max-height: 140px; }
 .composer textarea:focus { outline: none; }
 .composer textarea::placeholder { color: #7e93b8; }
 .icon-btn {
@@ -334,7 +369,7 @@ input, textarea, select { font-family: inherit; }
 }
 .send-btn:hover { background: #3a86ef; }
 .send-btn:disabled { opacity: 0.5; }
-.attach-note { max-width: 720px; margin: 6px auto 0; padding: 0 8px; font-size: 12px; color: #9db1d4; }
+.attach-note { max-width: 760px; margin: 6px auto 0; padding: 0 8px; font-size: 12px; color: #9db1d4; }
 /* ---------- Panels: settings / about / memory ---------- */
 .panel { flex: 1; overflow-y: auto; padding: 20px 16px; }
 .panel-inner { max-width: 560px; margin: 0 auto; }

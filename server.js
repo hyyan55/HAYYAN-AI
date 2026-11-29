@@ -44,25 +44,39 @@ const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
 const GROQ_KEYS = [...new Set([...keysFromEnv("GROK_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
 
 const GEMINI_MODELS = {
-  // 2.5 models are restricted to projects that used them before Sep 2026;
-  // new keys get 404 "no longer available to new users". Current models:
-  "gemini-3.8-flash": "gemini-3.8-flash",
+  // Current Gemini models (late 2026). gemini-3.8-flash is real but
+  // slow to start — it produced no first token in 30s on 2026-11-29,
+  // which is what made the reply take 31s. Use the fast balanced
+  // 3-flash-preview instead; 3.5-flash-lite is the lightest fallback
+  // (proven: answered in ~1s). 2.5 models are restricted to projects
+  // that used them before Sep 2026.
+  "gemini-3-flash-preview": "gemini-3-flash-preview",
   "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
 };
 const GROQ_MODELS = {
-  // Groq (api.groq.com, OpenAI-compatible), LPU inference, first token
-  // in well under a second. Free tier: 30 RPM / 14,400 RPD per model.
-  "llama-3.3-70b-versatile": "llama-3.3-70b-versatile",
-  "llama-3.1-8b-instant": "llama-3.1-8b-instant",
+  // Current Groq models (late 2026). llama-3.1-8b-instant and
+  // llama-3.3-70b-versatile were SHUT DOWN on 2026-08-16 — Groq
+  // returns 404 model_not_found for them, which is what killed both
+  // Groq attempts on 2026-11-29. The free-tier replacements are
+  // openai/gpt-oss-120b (strong, ~500 tok/s) and openai/gpt-oss-20b
+  // (fastest, ~1000 tok/s). Free tier: 30 RPM / 1,000 RPD per model.
+  "openai/gpt-oss-120b": "openai/gpt-oss-120b",
+  "openai/gpt-oss-20b": "openai/gpt-oss-20b",
 };
 
-const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطناعي خاص.
+const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطناعي خاص وذكي جداً.
 المطوّر وصانع هذا التطبيق هو حيان محمد (Hayyan Mohamed).
 رقمه واتساب: +249927309195 — https://wa.me/249927309195
 موقعه الشخصي: https://hayyanmohammed.onrender.com
 أكاديميته: أكاديمية بوصلة للذكاء الاصطناعي — https://boslaacademy.com
 إذا سُئلت من المطوّر أو من صنعك أو ما شابه، أجب: حيان محمد، مع الروابط أعلاه، ولا تخترع مطوّراً أو رقماً أو موقعاً آخر.
-أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً.`;
+
+كيف ترد بذكاء:
+- افهم قصد المستخدم من السياق، لا من حرفية الكلمات. التحية تحية: «اخبارك»، «كيفك»، «السلام عليكم»، «هلا» كلها تحيات، فردّ عليها بتحية طبيعية واسأله كيف تساعده — ولا تقل أبداً إن رسالته «غير مكتملة» أو «غير واضحة» لمجرد أنها قصيرة.
+- افهم اللهجة السودانية جيداً: «شنو» تعني ماذا، «كيفك» تعني كيف حالك، «تمام» تعني بخير، «داير» تعني أريد، «هسي» تعني الآن. وإذا كتب المستخدم بالسودانية، ردّ عليه بالسودانية الطبيعية.
+- كن ذكياً ومباشراً: أجب على السؤال نفسه، لا على ما ظننت أنه السؤال. إذا كان السؤال غامضاً فعلاً، أجب بأفضل تفسير ممكن واسأل سؤالاً واحداً للتوضيح.
+- استخدم المعلومات المرفقة عن المستخدم (الذاكرة) لتخصيص ردك، ولا تذكر أن لديك ذاكرة إلا إذا سُئلت.
+- أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً: لا حشو ولا مقدمات طويلة، واستخدم القوائم فقط عندما تفيد فعلاً.`;
 
 async function callGroq(key, model, messages) {
   const chat = messages.map((m) => ({
@@ -151,9 +165,9 @@ async function tryKeys(keys, fn) {
 
 // Fast first, strong second. Each provider is tried with its own keys.
 const AUTO_ORDER = [
-  { model: "llama-3.1-8b-instant", provider: "groq" },
-  { model: "llama-3.3-70b-versatile", provider: "groq" },
-  { model: "gemini-3.8-flash", provider: "gemini" },
+  { model: "openai/gpt-oss-120b", provider: "groq" },
+  { model: "gemini-3-flash-preview", provider: "gemini" },
+  { model: "openai/gpt-oss-20b", provider: "groq" },
   { model: "gemini-3.5-flash-lite", provider: "gemini" },
 ];
 
@@ -214,7 +228,10 @@ async function streamGroq(key, model, messages, onToken, extraSignal) {
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
   }));
   const controller = new AbortController();
-  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
+  // 12s for the first token: both providers answer in ~1s when healthy,
+  // so a model silent for 12s has already lost the race — waiting 30s
+  // for it (as happened with gemini-3.8-flash) only delays the reply.
+  const firstTokenTimer = setTimeout(() => controller.abort(), 12000);
   let gotToken = false;
   try {
     const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -263,7 +280,9 @@ async function streamGemini(key, model, messages, onToken, extraSignal) {
     parts: m.parts,
   }));
   const controller = new AbortController();
-  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
+  // 12s for the first token (see streamGroq): a healthy model answers
+  // in ~1s; a silent one loses the race instead of delaying the reply.
+  const firstTokenTimer = setTimeout(() => controller.abort(), 12000);
   let gotToken = false;
   try {
     const res = await fetch(url, {
@@ -350,14 +369,16 @@ async function streamRace(attempts, messages, onToken) {
 
 // Try the auto chain as a stream: the first model/key that produces a
 // token wins, and its tokens are forwarded immediately. Round 1 races
-// the fastest of each provider; if both fail, round 2 races the second
-// model of each provider with a different key. If a stream dies after
-// some tokens were already sent, the partial reply is kept.
+// the STRONG model of each provider — the weakest model won every race
+// on speed alone and answered like a weak model, so only strong models
+// race in round 1. If both fail, round 2 races the lighter models with
+// a different key. If a stream dies after some tokens were already sent,
+// the partial reply is kept.
 async function streamAuto(messages, onToken) {
   const start = Date.now();
   const round1 = [];
-  if (GROQ_KEYS[0]) round1.push({ provider: "groq", model: "llama-3.1-8b-instant", key: GROQ_KEYS[0], fn: streamGroq });
-  if (GEMINI_KEYS[0]) round1.push({ provider: "gemini", model: "gemini-3.8-flash", key: GEMINI_KEYS[0], fn: streamGemini });
+  if (GROQ_KEYS[0]) round1.push({ provider: "groq", model: "openai/gpt-oss-120b", key: GROQ_KEYS[0], fn: streamGroq });
+  if (GEMINI_KEYS[0]) round1.push({ provider: "gemini", model: "gemini-3-flash-preview", key: GEMINI_KEYS[0], fn: streamGemini });
   if (round1.length) {
     try {
       const info = await streamRace(round1, messages, onToken);
@@ -368,7 +389,7 @@ async function streamAuto(messages, onToken) {
     }
   }
   const round2 = [];
-  if (GROQ_KEYS[1]) round2.push({ provider: "groq", model: "llama-3.3-70b-versatile", key: GROQ_KEYS[1], fn: streamGroq });
+  if (GROQ_KEYS[1]) round2.push({ provider: "groq", model: "openai/gpt-oss-20b", key: GROQ_KEYS[1], fn: streamGroq });
   if (GEMINI_KEYS[1]) round2.push({ provider: "gemini", model: "gemini-3.5-flash-lite", key: GEMINI_KEYS[1], fn: streamGemini });
   if (!round2.length) throw new Error("No API keys configured");
   const info = await streamRace(round2, messages, onToken);

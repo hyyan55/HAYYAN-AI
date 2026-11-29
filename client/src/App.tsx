@@ -15,9 +15,6 @@ type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
 type Msg = { role: "user" | "assistant"; parts: Part[]; text: string };
 type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number };
 
-const DEVELOPER_PROMPT =
-  "أنت HAYYAN AI. المطوّر هو حيان محمد (Hayyan Mohamed). واتساب: https://wa.me/249927309195 — الموقع: https://hayyanmohammed.onrender.com — الأكاديمية: https://boslaacademy.com. إذا سُئلت من المطوّر، أجب: حيان محمد مع هذه الروابط.";
-
 function uid() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
@@ -32,7 +29,10 @@ function renderInline(s: string): string {
   let out = escapeHtml(s);
   out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
   out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  // Single *...* is BOLD too (WhatsApp convention, and what the models
+  // actually emit). It must never become <em>: italic Arabic in this
+  // design reads as a slanted serif and looks broken.
+  out = out.replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<strong>$2</strong>");
   out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
   out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
   return out;
@@ -238,8 +238,9 @@ export default function App() {
     }
   }
 
-  async function send() {
-    if (!input.trim() && !attach) return;
+  async function send(preset?: string) {
+    const text = (preset ?? input).trim();
+    if (!text && !attach) return;
     if (!API_URL) {
       setError("اضبط رابط خادم Render أولاً من الإعدادات (VITE_API_URL)، ثم أعد المحاولة.");
       return;
@@ -249,14 +250,14 @@ export default function App() {
     setSending(true);
     let chat = active;
     if (!chat) {
-      chat = { id: uid(), title: input.slice(0, 40) || "محادثة جديدة", messages: [], updatedAt: Date.now() };
+      chat = { id: uid(), title: text.slice(0, 40) || "محادثة جديدة", messages: [], updatedAt: Date.now() };
       setChats((p) => [chat!, ...p]);
       setActiveId(chat!.id);
     }
     const parts: Part[] = [];
     if (attach) parts.push(attach);
-    if (input.trim()) parts.push({ text: input.trim() });
-    const userMsg: Msg = { role: "user", parts, text: input.trim() || attachName };
+    if (text) parts.push({ text });
+    const userMsg: Msg = { role: "user", parts, text: text || attachName };
     const history = [...chat.messages, userMsg];
     setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: history, updatedAt: Date.now() } : c)));
     setInput("");
@@ -270,9 +271,12 @@ export default function App() {
       const token = await currentUser.getIdToken();
       // This user's own memory only, sent with every request so the
       // models understand this person — never another user's memory.
+      // The developer identity lives in the server's system prompt, so
+      // it is NOT repeated here as a fake user message (that confused
+      // the smaller models into answering about the prompt itself).
       const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
       const payloadMessages = [
-        { role: "user", parts: [{ text: DEVELOPER_PROMPT + "\n" + memoryText }] },
+        ...(memoryText ? [{ role: "user" as const, parts: [{ text: memoryText }] }] : []),
         ...history.map((m) => ({ role: m.role, parts: m.parts })),
       ];
       // No model choice in the UI: the server picks automatically and
@@ -358,7 +362,7 @@ export default function App() {
         }
       }
       if (!started) throw new Error("تعذّر الوصول للذكاء الاصطناعي");
-      if (useMemory && history.length === 2 && input.trim().length > 10) {
+      if (useMemory && history.length === 2 && text.length > 10) {
         setFacts((f) => (f.length < 20 ? f : f));
       }
     } catch (e: any) {
@@ -507,8 +511,15 @@ export default function App() {
           <div className="messages" ref={messagesRef}>
             {!active && (
               <div className="empty-chat">
-                <h2>مرحباً، {user.displayName || "بك"}</h2>
-                <p>اسأل أي شيء، وسأرد عليك.</p>
+                <div className="empty-mark">ح</div>
+                <h2>أهلاً {user.displayName || "بك"}، كيف أقدر أساعدك؟</h2>
+                <p>اسأل عن أي شيء — شرح، كتابة، ترجمة، أفكار، أو نقاش مفتوح.</p>
+                <div className="suggestions">
+                  <button onClick={() => send("اشرح لي موضوعاً صعباً بطريقة بسيطة")}>اشرح لي موضوعاً صعباً</button>
+                  <button onClick={() => send("ساعدني أكتب رسالة احترافية")}>اكتب لي رسالة</button>
+                  <button onClick={() => send("ساعدني أراجع دروسي وأفهمها")}>ساعدني في الدراسة</button>
+                  <button onClick={() => send("ترجم لي هذا النص للإنجليزية")}>ترجم نصاً</button>
+                </div>
               </div>
             )}
             {active?.messages.map((m, i) =>
@@ -526,7 +537,7 @@ export default function App() {
             {sending && active?.messages[active.messages.length - 1]?.role !== "assistant" && (
               <div className="msg-row assistant">
                 <span className="avatar">ح</span>
-                <div className="msg assistant thinking">جارٍ التفكير…</div>
+                <div className="msg assistant thinking"><span className="dot" /><span className="dot" /><span className="dot" /></div>
               </div>
             )}
             {error && <p className="error">{error}</p>}
@@ -535,9 +546,9 @@ export default function App() {
             <div className="composer">
               <input ref={fileRef} type="file" hidden onChange={(e) => e.target.files && handleFile(e.target.files[0])} />
               <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">📎</button>
-              <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="اكتب رسالتك…" rows={1}
+              <textarea value={input} onChange={(e) => { setInput(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px"; }} placeholder="اكتب رسالتك…" rows={1}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
-              <button className="send-btn" onClick={send} disabled={sending} aria-label="إرسال">
+              <button className="send-btn" onClick={() => send()} disabled={sending || (!input.trim() && !attach)} aria-label="إرسال">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
               </button>
             </div>

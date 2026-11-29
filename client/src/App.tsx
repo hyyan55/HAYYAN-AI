@@ -12,11 +12,33 @@ import { auth, firebaseConfigured, googleProvider } from "./firebase";
 import { API_URL, DEVELOPER } from "./config";
 
 type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
-type Msg = { role: "user" | "assistant"; parts: Part[]; text: string };
-type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number };
+type Msg = { role: "user" | "assistant"; parts: Part[]; text: string; image?: string };
+type Doc = { name: string; text: string };
+type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number; doc?: Doc };
 
 function uid() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+// Base64 without blowing the stack on large files: the naive
+// String.fromCharCode(...bytes) spread crashes past ~100k elements.
+function arrayBufferToBase64(buf: ArrayBuffer) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(bin);
+}
+
+// Is this message asking for an image (Nano Banana)? Generation verbs
+// only — a bare «صورة» does not trigger it, so talking about a photo
+// never turns into an image request by accident.
+const IMAGE_REQUEST_RE =
+  /(ارسم|رسم|أنشئ صورة|انشئ صورة|إنشاء صورة|انشاء صورة|اعمل صورة|أعمل صورة|ولّد صورة|ولد صورة|صمّم صورة|صمم صورة|أنشئ لي صورة|ارسم لي|generate (an? )?image|create (an? )?image|draw( (a|an|me))?|make (me )?(an? )?image|paint( (a|an|me))?)/i;
+function isImageRequest(text: string) {
+  return IMAGE_REQUEST_RE.test(text);
 }
 
 // ---------- Safe Markdown rendering for assistant replies ----------
@@ -171,7 +193,17 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [attach, setAttach] = useState<Part | null>(null);
   const [attachName, setAttachName] = useState("");
+  const [pendingDoc, setPendingDoc] = useState<Doc | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  const [toast, setToast] = useState("");
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    if (toastTimer.current) clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 2500);
+  }
 
   useEffect(() => {
     if (!user) return;
@@ -226,33 +258,311 @@ export default function App() {
     setDrawer(false);
   }
 
+  async function getToken() {
+    // Always use the real Firebase User (its getIdToken method), never
+    // a plain copy of it.
+    const currentUser = user && typeof user.getIdToken === "function" ? user : auth?.currentUser;
+    if (!currentUser) throw new Error("سجّل الدخول من جديد ثم أعد المحاولة");
+    return currentUser.getIdToken();
+  }
+
   async function handleFile(file: File) {
     setAttachName(file.name);
+    setError("");
     if (file.type.startsWith("image/")) {
-      const data = await file.arrayBuffer();
-      const b64 = btoa(String.fromCharCode(...new Uint8Array(data)));
+      const b64 = arrayBufferToBase64(await file.arrayBuffer());
       setAttach({ inlineData: { mimeType: file.type, data: b64 } });
-    } else {
+      setPendingDoc(null);
+      return;
+    }
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".pdf") || lower.endsWith(".pptx") || lower.endsWith(".ppt")) {
+      // Documents are read on the server (/api/extract) — the client
+      // never parses binary files itself, so a PDF/PPTX can never
+      // arrive as garbage text.
+      if (file.size > 10 * 1024 * 1024) {
+        setError("الملف كبير جداً — الحد 10 ميغابايت");
+        setAttachName("");
+        return;
+      }
+      setExtracting(true);
+      try {
+        const token = await getToken();
+        const b64 = arrayBufferToBase64(await file.arrayBuffer());
+        const res = await fetch(`${API_URL}/api/extract`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ name: file.name, mimeType: file.type, data: b64 }),
+        });
+        const data = await res.json().catch(() => ({} as any));
+        if (!res.ok) throw new Error(data.error || "تعذّر قراءة الملف");
+        if (data.empty) {
+          setError("الملف ما فيه نص قابل للقراءة — ممكن يكون صور مسحوبة (سكانر).");
+          setAttachName("");
+          return;
+        }
+        setPendingDoc({ name: file.name, text: data.text });
+        setAttach(null);
+        showToast(data.truncated ? "قرأت الملف — أخذت أول 15 ألف حرف منه" : "تمت قراءة الملف");
+      } catch (e: any) {
+        setError(e.message || "تعذّر قراءة الملف");
+        setAttachName("");
+      } finally {
+        setExtracting(false);
+      }
+      return;
+    }
+    try {
       const text = await file.text();
+      if (!text.trim()) throw new Error("empty");
       setAttach({ text: `[ملف: ${file.name}]\n${text.slice(0, 20000)}` });
+      setPendingDoc(null);
+    } catch {
+      setError("نوع الملف غير مدعوم — أرفق صورة أو PDF أو PowerPoint");
+      setAttachName("");
+    }
+  }
+
+  // ---------- Message tools: copy / share / download ----------
+  async function copyText(t: string) {
+    try {
+      await navigator.clipboard.writeText(t);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = t;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    showToast("تم النسخ");
+  }
+
+  async function shareText(t: string) {
+    if (navigator.share) {
+      try {
+        await navigator.share({ title: "HAYYAN AI", text: t });
+        return;
+      } catch {
+        // The user dismissed the share sheet — fall through to copy.
+      }
+    }
+    await copyText(t);
+    showToast("تم النسخ — شاركه من أي مكان");
+  }
+
+  function downloadImage(dataUrl: string, name: string) {
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    showToast("تم تحميل الصورة");
+  }
+
+  async function shareImage(dataUrl: string) {
+    try {
+      const blob = await (await fetch(dataUrl)).blob();
+      const file = new File([blob], "hayyan-ai.png", { type: blob.type || "image/png" });
+      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: "HAYYAN AI" });
+        return;
+      }
+    } catch {
+      // Sharing failed or was dismissed — fall back to download.
+    }
+    downloadImage(dataUrl, "hayyan-ai.png");
+  }
+
+  async function copyImage(dataUrl: string) {
+    try {
+      const blob = await (await fetch(dataUrl)).blob();
+      await navigator.clipboard.write([new ClipboardItem({ [blob.type || "image/png"]: blob })]);
+      showToast("تم نسخ الصورة");
+    } catch {
+      showToast("تعذّر نسخ الصورة — حمّلها بدلاً منها");
+    }
+  }
+
+  // Stream a text reply for this history and grow it on screen token
+  // by token. Shared by send() and regenerate() so both paths behave
+  // exactly the same way.
+  async function streamReply(chat: Chat, history: Msg[]) {
+    const token = await getToken();
+    // This user's own memory only, sent with every request so the
+    // models understand this person — never another user's memory.
+    // The developer identity lives in the server's system prompt, so
+    // it is NOT repeated here as a fake user message (that confused
+    // the smaller models into answering about the prompt itself).
+    const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
+    // The attached document's text rides along with every request in
+    // this chat (not stored inside the messages), so follow-ups like
+    // «لخّصه» or «اشرح الجزء الثاني» still work without re-attaching.
+    const docText = chat.doc
+      ? `[مستند مرفق: ${chat.doc.name}]\n${chat.doc.text}\n\n(نص المستند أعلاه — استخدمه للإجابة عن أسئلة المستخدم عنه.)`
+      : "";
+    const payloadMessages = [
+      ...(memoryText ? [{ role: "user" as const, parts: [{ text: memoryText }] }] : []),
+      ...(docText ? [{ role: "user" as const, parts: [{ text: docText }] }] : []),
+      ...history.map((m) => ({ role: m.role, parts: m.parts })),
+    ];
+    // No model choice in the UI: the server picks automatically and
+    // falls through to the next model when one fails or is exhausted.
+    // STREAMING: the reply appears word by word as it is generated,
+    // so the user sees the answer starting in about a second instead
+    // of waiting for the whole reply. Retry on a pure network failure
+    // (e.g. the server restarting for a deploy): the request never
+    // reached the server, so retrying is safe. Overall wait is capped
+    // at 90s with a clear message.
+    let res: Response | undefined;
+    let lastFetchError: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 90000);
+        try {
+          res = await fetch(`${API_URL}/api/chat-stream`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ model: "auto", messages: payloadMessages }),
+            signal: controller.signal,
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({} as any));
+          throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
+        }
+        lastFetchError = null;
+        break;
+      } catch (e: any) {
+        lastFetchError = e;
+        if (e.name === "AbortError") throw new Error("تأخر الرد أكثر من المتوقع، حاول مرة أخرى");
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+    if (!res) throw lastFetchError || new Error("تعذّر الوصول للخادم");
+    // Read the SSE stream and grow the reply on screen token by token.
+    const reader = res.body!.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let replyText = "";
+    let started = false;
+    let finished = false;
+    const appendToken = (t: string) => {
+      replyText += t;
+      if (!started) {
+        started = true;
+        const reply: Msg = { role: "assistant", parts: [{ text: replyText }], text: replyText };
+        setChats((p) => p.map((c) => (c.id === chat.id ? { ...c, messages: [...history, reply] } : c)));
+      } else {
+        setChats((p) =>
+          p.map((c) =>
+            c.id === chat.id
+              ? {
+                  ...c,
+                  messages: c.messages.map((m, i) =>
+                    i === c.messages.length - 1 && m.role === "assistant"
+                      ? { ...m, parts: [{ text: replyText }], text: replyText }
+                      : m,
+                  ),
+                }
+              : c,
+          ),
+        );
+      }
+    };
+    while (!finished) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() || "";
+      for (const ev of events) {
+        const line = ev.split("\n").find((l) => l.startsWith("data:"));
+        if (!line) continue;
+        const payload = JSON.parse(line.slice(5).trim());
+        if (payload.error) throw new Error(payload.error);
+        if (payload.text) appendToken(payload.text);
+        if (payload.done) finished = true;
+      }
+    }
+    if (!started) throw new Error("تعذّر الوصول للذكاء الاصطناعي");
+  }
+
+  // Generate an image with Nano Banana (/api/image). With an attached
+  // image the same call edits that image instead of starting from
+  // scratch.
+  async function sendImage(chat: Chat, history: Msg[], text: string, image: Part["inlineData"] | null) {
+    const token = await getToken();
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 90000);
+    try {
+      const res = await fetch(`${API_URL}/api/image`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ message: text, image: image || null }),
+        signal: controller.signal,
+      });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(data.error || "تعذّر إنشاء الصورة");
+      const imgMsg: Msg = {
+        role: "assistant",
+        parts: [{ text: data.text || "" }],
+        text: data.text || "إليك الصورة:",
+        image: data.image,
+      };
+      setChats((p) => p.map((c) => (c.id === chat.id ? { ...c, messages: [...history, imgMsg] } : c)));
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Re-run the last turn: drop the last assistant reply and stream a
+  // fresh one for the same user message. Images cannot be regenerated.
+  async function regenerate() {
+    if (!active || sending) return;
+    const msgs = active.messages;
+    const last = msgs[msgs.length - 1];
+    if (!last || last.role !== "assistant" || last.image) return;
+    if (!msgs.some((m) => m.role === "user")) return;
+    const history = msgs.slice(0, -1);
+    setChats((p) => p.map((c) => (c.id === active.id ? { ...c, messages: history } : c)));
+    setSending(true);
+    setError("");
+    try {
+      await streamReply(active, history);
+    } catch (e: any) {
+      setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
+    } finally {
+      setSending(false);
     }
   }
 
   async function send(preset?: string) {
-    const text = (preset ?? input).trim();
-    if (!text && !attach) return;
+    const rawText = (preset ?? input).trim();
+    if (!rawText && !attach && !pendingDoc) return;
     if (!API_URL) {
       setError("اضبط رابط خادم Render أولاً من الإعدادات (VITE_API_URL)، ثم أعد المحاولة.");
       return;
     }
     if (!user || !auth) return;
+    // A document with no question means «explain it»; an image request
+    // never consumes a pending document.
+    const text = rawText || (pendingDoc ? "اشرح لي هذا المستند" : "");
+    const useDoc = !!pendingDoc && !isImageRequest(text);
     setError("");
     setSending(true);
     let chat = active;
     if (!chat) {
-      chat = { id: uid(), title: text.slice(0, 40) || "محادثة جديدة", messages: [], updatedAt: Date.now() };
+      chat = { id: uid(), title: text.slice(0, 40) || "محادثة جديدة", messages: [], updatedAt: Date.now(), doc: useDoc ? pendingDoc! : undefined };
       setChats((p) => [chat!, ...p]);
       setActiveId(chat!.id);
+    } else if (useDoc) {
+      chat = { ...chat, doc: pendingDoc! };
+      setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, doc: pendingDoc! } : c)));
     }
     const parts: Part[] = [];
     if (attach) parts.push(attach);
@@ -263,107 +573,12 @@ export default function App() {
     setInput("");
     setAttach(null);
     setAttachName("");
+    if (useDoc) setPendingDoc(null);
     try {
-      // Always use the real Firebase User (its getIdToken method), never
-      // a plain copy of it.
-      const currentUser = typeof user.getIdToken === "function" ? user : auth?.currentUser;
-      if (!currentUser) throw new Error("سجّل الدخول من جديد ثم أعد المحاولة");
-      const token = await currentUser.getIdToken();
-      // This user's own memory only, sent with every request so the
-      // models understand this person — never another user's memory.
-      // The developer identity lives in the server's system prompt, so
-      // it is NOT repeated here as a fake user message (that confused
-      // the smaller models into answering about the prompt itself).
-      const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
-      const payloadMessages = [
-        ...(memoryText ? [{ role: "user" as const, parts: [{ text: memoryText }] }] : []),
-        ...history.map((m) => ({ role: m.role, parts: m.parts })),
-      ];
-      // No model choice in the UI: the server picks automatically and
-      // falls through to the next model when one fails or is exhausted.
-      // STREAMING: the reply appears word by word as it is generated,
-      // so the user sees the answer starting in about a second instead
-      // of waiting for the whole reply. Retry on a pure network failure
-      // (e.g. the server restarting for a deploy): the request never
-      // reached the server, so retrying is safe. Overall wait is capped
-      // at 90s with a clear message.
-      let res: Response | undefined;
-      let lastFetchError: any = null;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 90000);
-          try {
-            res = await fetch(`${API_URL}/api/chat-stream`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-              body: JSON.stringify({ model: "auto", messages: payloadMessages }),
-              signal: controller.signal,
-            });
-          } finally {
-            clearTimeout(timer);
-          }
-          if (!res.ok) {
-            const data = await res.json().catch(() => ({} as any));
-            throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
-          }
-          lastFetchError = null;
-          break;
-        } catch (e: any) {
-          lastFetchError = e;
-          if (e.name === "AbortError") throw new Error("تأخر الرد أكثر من المتوقع، حاول مرة أخرى");
-          if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
-        }
-      }
-      if (!res) throw lastFetchError || new Error("تعذّر الوصول للخادم");
-      // Read the SSE stream and grow the reply on screen token by token.
-      const reader = res.body!.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      let replyText = "";
-      let started = false;
-      let finished = false;
-      const appendToken = (t: string) => {
-        replyText += t;
-        if (!started) {
-          started = true;
-          const reply: Msg = { role: "assistant", parts: [{ text: replyText }], text: replyText };
-          setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: [...history, reply] } : c)));
-        } else {
-          setChats((p) =>
-            p.map((c) =>
-              c.id === chat!.id
-                ? {
-                    ...c,
-                    messages: c.messages.map((m, i) =>
-                      i === c.messages.length - 1 && m.role === "assistant"
-                        ? { ...m, parts: [{ text: replyText }], text: replyText }
-                        : m,
-                    ),
-                  }
-                : c,
-            ),
-          );
-        }
-      };
-      while (!finished) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const events = buffer.split("\n\n");
-        buffer = events.pop() || "";
-        for (const ev of events) {
-          const line = ev.split("\n").find((l) => l.startsWith("data:"));
-          if (!line) continue;
-          const payload = JSON.parse(line.slice(5).trim());
-          if (payload.error) throw new Error(payload.error);
-          if (payload.text) appendToken(payload.text);
-          if (payload.done) finished = true;
-        }
-      }
-      if (!started) throw new Error("تعذّر الوصول للذكاء الاصطناعي");
-      if (useMemory && history.length === 2 && text.length > 10) {
-        setFacts((f) => (f.length < 20 ? f : f));
+      if (isImageRequest(text)) {
+        await sendImage(chat, history, text, attach?.inlineData || null);
+      } else {
+        await streamReply(chat, history);
       }
     } catch (e: any) {
       setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
@@ -521,12 +736,14 @@ export default function App() {
                   <img src="/hayyan-ai-chat-icon-wink.png" className="empty-mark-img empty-mark-wink" alt="" aria-hidden="true" />
                 </div>
                 <h2>أهلاً {user.displayName || "بك"}، كيف أقدر أساعدك؟</h2>
-                <p>اسأل عن أي شيء — شرح، كتابة، ترجمة، أفكار، أو نقاش مفتوح.</p>
+                <p>اسأل عن أي شيء — أو أرفق PDF أو PowerPoint لأشرحه لك، أو اطلب مني أرسم صورة.</p>
                 <div className="suggestions">
                   <button onClick={() => send("اشرح لي موضوعاً صعباً بطريقة بسيطة")}>اشرح لي موضوعاً صعباً</button>
                   <button onClick={() => send("ساعدني أكتب رسالة احترافية")}>اكتب لي رسالة</button>
                   <button onClick={() => send("ساعدني أراجع دروسي وأفهمها")}>ساعدني في الدراسة</button>
                   <button onClick={() => send("ترجم لي هذا النص للإنجليزية")}>ترجم نصاً</button>
+                  <button onClick={() => send("ارسم لي صورة مدينة مستقبلية")}>ارسم لي صورة</button>
+                  <button onClick={() => send("اكتب لي قصة قصيرة")}>اكتب لي قصة قصيرة</button>
                 </div>
               </div>
             )}
@@ -534,11 +751,47 @@ export default function App() {
               m.role === "assistant" ? (
                 <div key={i} className="msg-row assistant">
                   <img src="/hayyan-ai-chat-icon.png" className="avatar avatar-img" alt="HAYYAN AI" />
-                  <div className="msg assistant" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.text) }} />
+                  <div className="msg-col">
+                    {m.image ? (
+                      <div className="msg-image-wrap">
+                        <img className="msg-img generated" src={m.image} alt="صورة مولّدة" />
+                        {m.text && m.text !== "إليك الصورة:" && (
+                          <div className="msg assistant" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.text) }} />
+                        )}
+                      </div>
+                    ) : (
+                      <div className="msg assistant" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.text) }} />
+                    )}
+                    <div className="msg-actions">
+                      {m.image ? (
+                        <>
+                          <button className="action-btn" onClick={() => downloadImage(m.image!, "hayyan-ai.png")}>تحميل</button>
+                          <button className="action-btn" onClick={() => shareImage(m.image!)}>مشاركة</button>
+                          <button className="action-btn" onClick={() => copyImage(m.image!)}>نسخ الصورة</button>
+                        </>
+                      ) : (
+                        <>
+                          <button className="action-btn" onClick={() => copyText(m.text)}>نسخ</button>
+                          <button className="action-btn" onClick={() => shareText(m.text)}>مشاركة</button>
+                          {i === active.messages.length - 1 && (
+                            <button className="action-btn" onClick={regenerate} disabled={sending}>إعادة توليد</button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
                 </div>
               ) : (
                 <div key={i} className="msg-row user">
-                  <div className="msg user">{m.text}</div>
+                  <div className="msg-user-wrap">
+                    {m.parts.filter((p) => p.inlineData).map((p, j) => (
+                      <img key={j} className="msg-img" src={`data:${p.inlineData!.mimeType};base64,${p.inlineData!.data}`} alt="صورة مرفقة" />
+                    ))}
+                    {m.text && <div className="msg user">{m.text}</div>}
+                    <div className="msg-actions user-actions">
+                      <button className="action-btn" onClick={() => copyText(m.text)}>نسخ</button>
+                    </div>
+                  </div>
                 </div>
               ),
             )}
@@ -552,7 +805,7 @@ export default function App() {
           </div>
           <div className="composer-wrap">
             <div className="composer">
-              <input ref={fileRef} type="file" hidden onChange={(e) => e.target.files && handleFile(e.target.files[0])} />
+              <input ref={fileRef} type="file" hidden accept=".pdf,.pptx,.ppt,image/*" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleFile(f); }} />
               <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
               </button>
@@ -562,10 +815,15 @@ export default function App() {
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
               </button>
             </div>
-            {attachName && <p className="attach-note">مرفق: {attachName}</p>}
+            {extracting && <p className="attach-note">جارٍ قراءة الملف…</p>}
+            {attachName && !extracting && (
+              <p className="attach-note">مرفق: {attachName}{pendingDoc ? " — سيشرحه لك عند الإرسال" : ""}</p>
+            )}
           </div>
         </main>
       )}
+
+      {toast && <div className="toast">{toast}</div>}
 
       {view === "memory" && (
         <main className="panel">
@@ -677,6 +935,9 @@ export default function App() {
                 <li><b>رد ذكي تلقائي</b> — يختار أفضل إجابة متاحة من غير ما تختار أي شيء.</li>
                 <li><b>خصوصية كاملة</b> — كل شخص له دردشاته وذاكرته الخاصة، ولا يرى أحد بيانات غيره.</li>
                 <li><b>صور وملفات</b> — أرسل صورة أو ملفاً وناقشه معه.</li>
+                <li><b>فهم المستندات</b> — أرفق PDF أو PowerPoint فيشرحه لك ويلخّصه ويجيب عن أسئلتك عنه.</li>
+                <li><b>توليد الصور</b> — اطلب صورة بوصفك وينشئها لك (نانو بنانا).</li>
+                <li><b>أدوات الرسائل</b> — انسخ أي رد أو شاركه أو أعد توليده بضغطة واحدة.</li>
                 <li><b>سجل دردشات</b> — محادثاتك محفوظة، تبحث فيها وترجع إليها متى شئت.</li>
               </ul>
             </div>

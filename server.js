@@ -17,6 +17,8 @@
 import express from "express";
 import cors from "cors";
 import admin from "firebase-admin";
+import { PDFParse } from "pdf-parse";
+import JSZip from "jszip";
 
 const app = express();
 app.use(cors());
@@ -42,6 +44,27 @@ const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
 // Groq keys live under the name GROK_API_KEY_* in Render (see header);
 // GROQ_API_KEY_* is also read if ever set.
 const GROQ_KEYS = [...new Set([...keysFromEnv("GROK_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
+
+// Verify the Firebase ID token the client sends (same rule for every
+// endpoint): when Firebase is configured, a missing token is a 401 and
+// a bad token throws; when it is not configured (local smoke tests),
+// the request is treated as anonymous. Thrown errors carry .auth so
+// the handlers can answer 401 instead of a generic 500.
+async function verifyUid(req) {
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+  if (admin.apps.length && token) {
+    const decoded = await admin.auth().verifyIdToken(token);
+    return decoded.uid;
+  }
+  if (admin.apps.length && !token) {
+    const err = new Error("سجّل الدخول أولاً");
+    err.auth = true;
+    err.status = 401;
+    throw err;
+  }
+  return "anonymous";
+}
 
 const GEMINI_MODELS = {
   // Current Gemini models (late 2026). gemini-3.8-flash is real but
@@ -77,6 +100,7 @@ const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطن
 - افهم اللهجة السودانية جيداً: «شنو» تعني ماذا، «كيفك» تعني كيف حالك، «تمام» تعني بخير، «داير» تعني أريد، «هسي» تعني الآن. وإذا كتب المستخدم بالسودانية، ردّ عليه بالسودانية الطبيعية.
 - كن ذكياً ومباشراً: أجب على السؤال نفسه، لا على ما ظننت أنه السؤال. إذا كان السؤال غامضاً فعلاً، أجب بأفضل تفسير ممكن واسأل سؤالاً واحداً للتوضيح.
 - استخدم المعلومات المرفقة عن المستخدم (الذاكرة) لتخصيص ردك، ولا تذكر أن لديك ذاكرة إلا إذا سُئلت.
+- إذا أرفق المستخدم مستنداً (PDF أو PowerPoint) وأُرسل لك نصه، أجب عنه من نص المستند نفسه: اشرحه أو لخّصه أو أجب عن أسئلته كما طلب، بلغة المستخدم ولهجته. إذا سأل عن شيء ليس في المستند، قل ذلك بوضوح ولا تخترع إجابة. لا تذكر أن النص «مرفق» كعذر، بل استخدمه مباشرة.
 - أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً: لا حشو ولا مقدمات طويلة، واستخدم القوائم فقط عندما تفيد فعلاً.`;
 
 async function callGroq(key, model, messages) {
@@ -398,6 +422,111 @@ async function streamAuto(messages, onToken) {
   return info;
 }
 
+// ---------- Document reading (PDF / PowerPoint) ----------
+// The client uploads the file as base64; the text is extracted here so
+// the client stays light and the extraction can be tested end to end.
+// PDF: pdf-parse v2 (PDFParse class). PPTX: a zip of slide XML — the
+// text lives in <a:t> runs, in slide order. Old binary .ppt is NOT a
+// zip and has no light parser, so it is refused with a clear message.
+const MAX_DOC_CHARS = 15000;
+
+function decodeXmlEntities(s) {
+  return s
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&amp;/g, "&");
+}
+
+async function extractPdfText(buffer) {
+  const parser = new PDFParse({ data: new Uint8Array(buffer) });
+  try {
+    const result = await parser.getText();
+    return { text: (result.text || "").trim(), pages: result.pages?.length || undefined };
+  } finally {
+    await parser.destroy().catch(() => {});
+  }
+}
+
+async function extractPptxText(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const slideNames = Object.keys(zip.files)
+    .filter((n) => /^ppt\/slides\/slide\d+\.xml$/.test(n))
+    .sort((a, b) => parseInt(a.match(/(\d+)\.xml$/)[1], 10) - parseInt(b.match(/(\d+)\.xml$/)[1], 10));
+  if (!slideNames.length) throw new Error("not a pptx file");
+  const parts = [];
+  for (const name of slideNames) {
+    const xml = await zip.file(name).async("string");
+    const texts = [...xml.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)].map((m) => decodeXmlEntities(m[1]));
+    parts.push(texts.join(" "));
+  }
+  return { text: parts.filter(Boolean).join("\n\n").trim(), slides: slideNames.length };
+}
+
+// ---------- Image generation (Nano Banana) ----------
+// "Nano Banana" is Google's image model gemini-2.5-flash-image. The
+// 2.5 family is restricted to pre-Sep-2026 projects, so if it 404s the
+// chain falls through to gemini-3.1-flash-image-preview (fast image
+// model). Keys rotate inside each model with the same tryKeys rules as
+// chat. With an attached image the same call becomes image-to-image
+// editing (the image is sent as an inlineData part before the prompt).
+const IMAGE_MODELS = ["gemini-2.5-flash-image", "gemini-3.1-flash-image-preview"];
+
+async function callGeminiImage(key, model, prompt, imagePart) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  const parts = [];
+  if (imagePart) parts.push({ inlineData: imagePart });
+  parts.push({ text: prompt });
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    // Image generation is slower than text: 60s per attempt.
+    signal: AbortSignal.timeout(60000),
+    body: JSON.stringify({
+      contents: [{ parts }],
+      generationConfig: { responseModalities: ["TEXT", "IMAGE"] },
+    }),
+  });
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const err = new Error(`Gemini image ${res.status}`);
+    err.status = res.status;
+    err.detail = body.slice(0, 300);
+    throw err;
+  }
+  const data = await res.json();
+  const allParts = data.candidates?.[0]?.content?.parts || [];
+  const img = allParts.find((p) => p.inlineData && p.inlineData.data);
+  const text = allParts.map((p) => p.text || "").join("").trim();
+  if (!img) {
+    const err = new Error("Gemini image sent no image");
+    err.detail = JSON.stringify(data).slice(0, 300);
+    throw err;
+  }
+  return { image: `data:${img.inlineData.mimeType || "image/png"};base64,${img.inlineData.data}`, text };
+}
+
+async function generateImage(prompt, imagePart) {
+  let lastError = null;
+  for (const model of IMAGE_MODELS) {
+    try {
+      const r = await tryKeys(GEMINI_KEYS, (k) => callGeminiImage(k, model, prompt, imagePart));
+      console.log("image generated by", model, "key", r.keyIndex);
+      return { ...r.text, model };
+    } catch (e) {
+      // A wrong model name (404) throws out of tryKeys at once; key and
+      // quota errors exhaust the keys first. Either way the next model
+      // in the list is still worth trying before giving up.
+      lastError = e;
+      console.error("image attempt", model, e.status || "", e.message, e.detail || "");
+    }
+  }
+  throw lastError || new Error("No Gemini keys configured");
+}
+
 app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
 
 // Streaming chat: the reply is sent word by word (SSE) so the user sees
@@ -405,16 +534,13 @@ app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
 // reply. Same auth and the same auto model chain as /api/chat.
 app.post("/api/chat-stream", async (req, res) => {
   res.on("error", () => {});
+  let uid;
   try {
-    let uid = "anonymous";
-    const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-    if (admin.apps.length && token) {
-      const decoded = await admin.auth().verifyIdToken(token);
-      uid = decoded.uid;
-    } else if (admin.apps.length && !token) {
-      return res.status(401).json({ error: "سجّل الدخول أولاً" });
-    }
+    uid = await verifyUid(req);
+  } catch (e) {
+    return res.status(401).json({ error: e.message });
+  }
+  try {
     const { messages = [] } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: "لا توجد رسائل" });
@@ -447,15 +573,7 @@ app.post("/api/chat", async (req, res) => {
   try {
     // 1) Verify Firebase ID token (skip only when Firebase is not configured,
     //    so the server can still be smoke-tested; production must set it).
-    let uid = "anonymous";
-    const authHeader = req.headers.authorization || "";
-    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
-    if (admin.apps.length && token) {
-      const decoded = await admin.auth().verifyIdToken(token);
-      uid = decoded.uid;
-    } else if (admin.apps.length && !token) {
-      return res.status(401).json({ error: "سجّل الدخول أولاً" });
-    }
+    const uid = await verifyUid(req);
 
     const { model = "gemini-2.5-flash", messages = [] } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
@@ -502,6 +620,7 @@ app.post("/api/chat", async (req, res) => {
     }
     return res.status(400).json({ error: "موديل غير معروف" });
   } catch (e) {
+    if (e.auth) return res.status(401).json({ error: e.message });
     console.error("chat error", e.status || "", e.message, e.detail || "");
     // Tell the client the real reason instead of one generic message,
     // so a key / quota / model problem can be told apart and fixed.
@@ -511,6 +630,71 @@ app.post("/api/chat", async (req, res) => {
     else if (e.status === 401 || e.status === 403) { msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render"; }
     else if (e.status === 404) { msg = "النموذج غير متاح حالياً من المزوّد"; }
     res.status(status).json({ error: msg });
+  }
+});
+
+// Read an uploaded document and return its text: the client sends the
+// file as base64 and the AI then answers from the returned text. PDF
+// and PowerPoint (.pptx) only; old binary .ppt and scanned image-only
+// PDFs are refused with a clear Arabic message instead of garbage.
+app.post("/api/extract", async (req, res) => {
+  try {
+    const uid = await verifyUid(req);
+    const { name = "", mimeType = "", data } = req.body || {};
+    if (!data || typeof data !== "string") return res.status(400).json({ error: "لم يصل أي ملف" });
+    const buffer = Buffer.from(data, "base64");
+    if (buffer.length > 10 * 1024 * 1024) return res.status(400).json({ error: "الملف كبير جداً — الحد 10 ميغابايت" });
+    const lower = String(name).toLowerCase();
+    let out;
+    if (lower.endsWith(".pdf") || mimeType === "application/pdf") {
+      out = await extractPdfText(buffer);
+    } else if (
+      lower.endsWith(".pptx") ||
+      mimeType === "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    ) {
+      out = await extractPptxText(buffer);
+    } else if (lower.endsWith(".ppt")) {
+      return res.status(400).json({ error: "ملف PowerPoint القديم (.ppt) غير مدعوم — حوّله إلى .pptx من PowerPoint ثم أرفقه" });
+    } else {
+      return res.status(400).json({ error: "نوع الملف غير مدعوم — أرفق PDF أو PowerPoint (.pptx)" });
+    }
+    let text = (out.text || "").replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+    if (!text) {
+      return res.json({ text: "", empty: true, name, pages: out.pages, slides: out.slides, truncated: false });
+    }
+    const truncated = text.length > MAX_DOC_CHARS;
+    if (truncated) text = text.slice(0, MAX_DOC_CHARS);
+    console.log("extract", uid, name, `${text.length} chars`, out.pages ? `${out.pages} pages` : out.slides ? `${out.slides} slides` : "");
+    res.json({ text, name, pages: out.pages, slides: out.slides, truncated, empty: false });
+  } catch (e) {
+    if (e.auth) return res.status(401).json({ error: e.message });
+    console.error("extract error", e.message);
+    res.status(400).json({ error: "تعذّر قراءة الملف — تأكد أنه PDF أو PowerPoint سليم" });
+  }
+});
+
+// Generate an image with Nano Banana (Gemini image models). Body:
+// { message: the description, image?: attached image as inlineData
+// for editing }. Returns { image: data URL, model, text? }.
+app.post("/api/image", async (req, res) => {
+  try {
+    const uid = await verifyUid(req);
+    const { message = "", image = null } = req.body || {};
+    const prompt = String(message || "").trim();
+    if (!prompt) return res.status(400).json({ error: "اكتب وصفاً للصورة التي تريدها" });
+    if (prompt.length > 2000) return res.status(400).json({ error: "وصف الصورة طويل جداً" });
+    if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
+    const out = await generateImage(prompt, image);
+    console.log("image", out.model, "uid", uid);
+    res.json({ image: out.image, model: out.model, text: out.text || "" });
+  } catch (e) {
+    if (e.auth) return res.status(401).json({ error: e.message });
+    console.error("image error", e.status || "", e.message, e.detail || "");
+    let msg = "تعذّر إنشاء الصورة، حاول مرة أخرى";
+    if (e.status === 429) msg = "وصلنا حد إنشاء الصور، حاول بعد قليل";
+    else if (e.status === 401 || e.status === 403) msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render";
+    else if (e.status === 404) msg = "توليد الصور غير متاح حالياً من المزوّد";
+    res.status(500).json({ error: msg });
   }
 });
 

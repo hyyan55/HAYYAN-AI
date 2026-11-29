@@ -22,6 +22,118 @@ function uid() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
 
+// ---------- Safe Markdown rendering for assistant replies ----------
+// Escapes HTML first, then renders bold, links, lists, headings and
+// code — so ** and [text](url) never show raw and links really open.
+function escapeHtml(s: string) {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+function renderInline(s: string): string {
+  let out = escapeHtml(s);
+  out = out.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^*\w])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  out = out.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  return out;
+}
+function renderMarkdown(text: string): string {
+  const lines = text.split("\n");
+  let html = "";
+  let para: string[] = [];
+  let inUl = false;
+  let inOl = false;
+  let inCode = false;
+  const flushPara = () => {
+    if (para.length) {
+      html += `<p>${para.map(renderInline).join("<br>")}</p>`;
+      para = [];
+    }
+  };
+  const closeLists = () => {
+    if (inUl) {
+      html += "</ul>";
+      inUl = false;
+    }
+    if (inOl) {
+      html += "</ol>";
+      inOl = false;
+    }
+  };
+  for (const raw of lines) {
+    const line = raw.replace(/\s+$/, "");
+    if (line.trim().startsWith("```")) {
+      flushPara();
+      closeLists();
+      if (inCode) {
+        html += "</code></pre>";
+        inCode = false;
+      } else {
+        html += "<pre><code>";
+        inCode = true;
+      }
+      continue;
+    }
+    if (inCode) {
+      html += escapeHtml(line) + "\n";
+      continue;
+    }
+    const t = line.trim();
+    if (!t) {
+      flushPara();
+      closeLists();
+      continue;
+    }
+    if (/^---+$/.test(t)) {
+      flushPara();
+      closeLists();
+      html += "<hr>";
+      continue;
+    }
+    const h = t.match(/^(#{1,3})\s+(.*)$/);
+    if (h) {
+      flushPara();
+      closeLists();
+      const lvl = h[1].length + 2;
+      html += `<h${lvl}>${renderInline(h[2])}</h${lvl}>`;
+      continue;
+    }
+    const item = t.match(/^(?:[-*•])\s+(.*)$/);
+    const num = t.match(/^\d+[.)]\s+(.*)$/);
+    if (item || num) {
+      flushPara();
+      if (num) {
+        if (inUl) {
+          html += "</ul>";
+          inUl = false;
+        }
+        if (!inOl) {
+          html += "<ol>";
+          inOl = true;
+        }
+        html += `<li>${renderInline(num[1])}</li>`;
+      } else {
+        if (inOl) {
+          html += "</ol>";
+          inOl = false;
+        }
+        if (!inUl) {
+          html += "<ul>";
+          inUl = true;
+        }
+        html += `<li>${renderInline(item![1])}</li>`;
+      }
+      continue;
+    }
+    closeLists();
+    para.push(t);
+  }
+  flushPara();
+  closeLists();
+  if (inCode) html += "</code></pre>";
+  return html;
+}
+
 export default function App() {
   // ---------- Auth gate: login FIRST, no chat before sign-in ----------
   const [user, setUser] = useState<User | null>(null);
@@ -85,6 +197,15 @@ export default function App() {
 
   const active = useMemo(() => chats.find((c) => c.id === activeId) || null, [chats, activeId]);
   const filtered = chats.filter((c) => c.title.includes(search) || c.messages.some((m) => m.text.includes(search)));
+
+  const messagesRef = useRef<HTMLDivElement>(null);
+  // Always follow the newest message: scroll to the bottom whenever the
+  // chat changes or a streamed reply grows, so the view never stays
+  // stuck at the top while new messages arrive below.
+  useEffect(() => {
+    const el = messagesRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [active?.messages, sending, view]);
 
   function newChat() {
     const c: Chat = { id: uid(), title: "محادثة جديدة", messages: [], updatedAt: Date.now() };
@@ -383,26 +504,42 @@ export default function App() {
 
       {view === "chat" && (
         <main className="chat-main">
-          <div className="messages">
+          <div className="messages" ref={messagesRef}>
             {!active && (
               <div className="empty-chat">
                 <h2>مرحباً، {user.displayName || "بك"}</h2>
                 <p>اسأل أي شيء، وسأرد عليك.</p>
               </div>
             )}
-            {active?.messages.map((m, i) => (
-              <div key={i} className={`msg ${m.role}`}>{m.text}</div>
-            ))}
-            {sending && <div className="msg assistant">جارٍ التفكير…</div>}
+            {active?.messages.map((m, i) =>
+              m.role === "assistant" ? (
+                <div key={i} className="msg-row assistant">
+                  <span className="avatar">ح</span>
+                  <div className="msg assistant" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.text) }} />
+                </div>
+              ) : (
+                <div key={i} className="msg-row user">
+                  <div className="msg user">{m.text}</div>
+                </div>
+              ),
+            )}
+            {sending && active?.messages[active.messages.length - 1]?.role !== "assistant" && (
+              <div className="msg-row assistant">
+                <span className="avatar">ح</span>
+                <div className="msg assistant thinking">جارٍ التفكير…</div>
+              </div>
+            )}
             {error && <p className="error">{error}</p>}
           </div>
           <div className="composer-wrap">
             <div className="composer">
               <input ref={fileRef} type="file" hidden onChange={(e) => e.target.files && handleFile(e.target.files[0])} />
-              <button className="btn-ghost" onClick={() => fileRef.current?.click()}>📎</button>
+              <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">📎</button>
               <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="اكتب رسالتك…" rows={1}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
-              <button className="btn" onClick={send} disabled={sending}>إرسال</button>
+              <button className="send-btn" onClick={send} disabled={sending} aria-label="إرسال">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
+              </button>
             </div>
             {attachName && <p className="attach-note">مرفق: {attachName}</p>}
           </div>

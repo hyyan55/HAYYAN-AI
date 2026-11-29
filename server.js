@@ -1,0 +1,157 @@
+// HAYYAN AI — backend proxy for Render
+// Developer: Hayyan Mohamed — https://wa.me/249927309195
+// https://hayyanmohammed.onrender.com — https://boslaacademy.com
+//
+// Keys live ONLY as Render env vars (GEMINI_API_KEY_1..8, GROK_API_KEY_1..).
+// They are never hardcoded, never logged, and never returned to the client.
+// The frontend calls POST /api/chat with a Firebase ID token; this server
+// verifies the token, then calls Gemini / Grok and rotates keys on 429/quota.
+
+import express from "express";
+import cors from "cors";
+import admin from "firebase-admin";
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: "20mb" }));
+
+const PORT = process.env.PORT || 3000;
+
+// Firebase Admin: verifies ID tokens. Uses Application Default Credentials
+// on Render when FIREBASE_PROJECT_ID is set; no service-account file in repo.
+if (process.env.FIREBASE_PROJECT_ID && !admin.apps.length) {
+  admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
+}
+
+function keysFromEnv(prefix) {
+  const out = [];
+  for (let i = 1; i <= 10; i++) {
+    const v = process.env[`${prefix}_${i}`];
+    if (v) out.push(v);
+  }
+  return out;
+}
+const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
+const GROK_KEYS = keysFromEnv("GROK_API_KEY");
+
+const GEMINI_MODELS = {
+  "gemini-2.5-flash": "gemini-2.5-flash",
+  "gemini-2.5-pro": "gemini-2.5-pro",
+};
+const GROK_MODELS = {
+  "grok-4": "grok-4",
+  "grok-3": "grok-3",
+};
+
+const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطناعي خاص.
+المطوّر وصانع هذا التطبيق هو حيان محمد (Hayyan Mohamed).
+رقمه واتساب: +249927309195 — https://wa.me/249927309195
+موقعه الشخصي: https://hayyanmohammed.onrender.com
+أكاديميته: أكاديمية بوصلة للذكاء الاصطناعي — https://boslaacademy.com
+إذا سُئلت من المطوّر أو من صنعك أو ما شابه، أجب: حيان محمد، مع الروابط أعلاه، ولا تخترع مطوّراً أو رقماً أو موقعاً آخر.
+أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً.`;
+
+async function callGemini(key, model, messages) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  const contents = messages.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: m.parts,
+  }));
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
+      contents,
+    }),
+  });
+  if (!res.ok) {
+    const err = new Error(`Gemini ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+}
+
+async function callGrok(key, model, messages) {
+  const chat = messages.map((m) => ({
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
+  }));
+  const res = await fetch("https://api.x.ai/v1/chat/completions", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${key}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "system", content: DEVELOPER_SYSTEM_PROMPT }, ...chat],
+    }),
+  });
+  if (!res.ok) {
+    const err = new Error(`Grok ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  return data.choices?.[0]?.message?.content || "";
+}
+
+async function tryKeys(keys, fn) {
+  let lastError = null;
+  for (let i = 0; i < keys.length; i++) {
+    try {
+      return { text: await fn(keys[i]), keyIndex: i };
+    } catch (e) {
+      lastError = e;
+      // Rotate only on rate-limit / quota / server errors; other errors stop here.
+      if (e.status !== 429 && e.status !== 503 && e.status !== 500) throw e;
+    }
+  }
+  throw lastError || new Error("No API keys configured");
+}
+
+app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
+
+app.post("/api/chat", async (req, res) => {
+  try {
+    // 1) Verify Firebase ID token (skip only when Firebase is not configured,
+    //    so the server can still be smoke-tested; production must set it).
+    let uid = "anonymous";
+    const authHeader = req.headers.authorization || "";
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
+    if (admin.apps.length && token) {
+      const decoded = await admin.auth().verifyIdToken(token);
+      uid = decoded.uid;
+    } else if (admin.apps.length && !token) {
+      return res.status(401).json({ error: "سجّل الدخول أولاً" });
+    }
+
+    const { model = "gemini-2.5-flash", messages = [] } = req.body || {};
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return res.status(400).json({ error: "لا توجد رسائل" });
+    }
+
+    let result;
+    if (GEMINI_MODELS[model]) {
+      if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
+      result = await tryKeys(GEMINI_KEYS, (k) => callGemini(k, GEMINI_MODELS[model], messages));
+      return res.json({ text: result.text, provider: "gemini", model, keyIndex: result.keyIndex, uid });
+    }
+    if (GROK_MODELS[model]) {
+      if (!GROK_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Grok في Render" });
+      result = await tryKeys(GROK_KEYS, (k) => callGrok(k, GROK_MODELS[model], messages));
+      return res.json({ text: result.text, provider: "grok", model, keyIndex: result.keyIndex, uid });
+    }
+    return res.status(400).json({ error: "موديل غير معروف" });
+  } catch (e) {
+    console.error("chat error", e.status || "", e.message);
+    res.status(e.status === 429 ? 429 : 500).json({
+      error: e.status === 429 ? "كل المفاتيح وصلت حد الاستخدام، حاول بعد قليل" : "تعذّر الوصول للذكاء الاصطناعي",
+    });
+  }
+});
+
+app.listen(PORT, () => console.log(`HAYYAN AI server on ${PORT}`));

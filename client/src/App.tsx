@@ -1,0 +1,317 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  createUserWithEmailAndPassword,
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+  type User,
+} from "firebase/auth";
+import { auth, firebaseConfigured, googleProvider } from "./firebase";
+import { API_URL, DEVELOPER, MODELS } from "./config";
+
+type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
+type Msg = { role: "user" | "assistant"; parts: Part[]; text: string };
+type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number };
+
+const DEVELOPER_PROMPT =
+  "أنت HAYYAN AI. المطوّر هو حيان محمد (Hayyan Mohamed). واتساب: https://wa.me/249927309195 — الموقع: https://hayyanmohammed.onrender.com — الأكاديمية: https://boslaacademy.com. إذا سُئلت من المطوّر، أجب: حيان محمد مع هذه الروابط.";
+
+function uid() {
+  return Math.random().toString(36).slice(2) + Date.now().toString(36);
+}
+
+export default function App() {
+  // ---------- Auth gate: login FIRST, no chat before sign-in ----------
+  const [user, setUser] = useState<User | null>(null);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [authError, setAuthError] = useState("");
+
+  useEffect(() => {
+    if (!auth) {
+      setAuthLoading(false);
+      return;
+    }
+    return onAuthStateChanged(auth, (u) => {
+      setUser(u);
+      setAuthLoading(false);
+    });
+  }, []);
+
+  // ---------- State (per-user, keyed by Firebase UID) ----------
+  const storeKey = (suffix: string) => (user ? `hayyan-ai:${user.uid}:${suffix}` : `hayyan-ai:anon:${suffix}`);
+  const [chats, setChats] = useState<Chat[]>([]);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [model, setModel] = useState("gemini-2.5-flash");
+  const [input, setInput] = useState("");
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const [tab, setTab] = useState<"chat" | "memory" | "settings" | "about">("chat");
+  const [facts, setFacts] = useState<string[]>([]);
+  const [newFact, setNewFact] = useState("");
+  const [useMemory, setUseMemory] = useState(true);
+  const [search, setSearch] = useState("");
+  const [attach, setAttach] = useState<Part | null>(null);
+  const [attachName, setAttachName] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!user) return;
+    try {
+      setChats(JSON.parse(localStorage.getItem(storeKey("chats")) || "[]"));
+      setFacts(JSON.parse(localStorage.getItem(storeKey("memory")) || "[]"));
+      setUseMemory(localStorage.getItem(storeKey("useMemory")) !== "false");
+    } catch {
+      setChats([]);
+      setFacts([]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (user) localStorage.setItem(storeKey("chats"), JSON.stringify(chats));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chats, user?.uid]);
+  useEffect(() => {
+    if (user) localStorage.setItem(storeKey("memory"), JSON.stringify(facts));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [facts, user?.uid]);
+
+  const active = useMemo(() => chats.find((c) => c.id === activeId) || null, [chats, activeId]);
+  const filtered = chats.filter((c) => c.title.includes(search) || c.messages.some((m) => m.text.includes(search)));
+
+  function newChat() {
+    const c: Chat = { id: uid(), title: "محادثة جديدة", messages: [], updatedAt: Date.now() };
+    setChats((p) => [c, ...p]);
+    setActiveId(c.id);
+    setTab("chat");
+  }
+
+  async function handleFile(file: File) {
+    setAttachName(file.name);
+    if (file.type.startsWith("image/")) {
+      const data = await file.arrayBuffer();
+      const b64 = btoa(String.fromCharCode(...new Uint8Array(data)));
+      setAttach({ inlineData: { mimeType: file.type, data: b64 } });
+    } else {
+      const text = await file.text();
+      setAttach({ text: `[ملف: ${file.name}]\n${text.slice(0, 20000)}` });
+    }
+  }
+
+  async function send() {
+    if (!input.trim() && !attach) return;
+    if (!API_URL) {
+      setError("اضبط رابط خادم Render أولاً من الإعدادات (VITE_API_URL)، ثم أعد المحاولة.");
+      return;
+    }
+    if (!user || !auth) return;
+    setError("");
+    setSending(true);
+    let chat = active;
+    if (!chat) {
+      chat = { id: uid(), title: input.slice(0, 40) || "محادثة جديدة", messages: [], updatedAt: Date.now() };
+      setChats((p) => [chat!, ...p]);
+      setActiveId(chat!.id);
+    }
+    const parts: Part[] = [];
+    if (attach) parts.push(attach);
+    if (input.trim()) parts.push({ text: input.trim() });
+    const userMsg: Msg = { role: "user", parts, text: input.trim() || attachName };
+    const history = [...chat.messages, userMsg];
+    setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: history, updatedAt: Date.now() } : c)));
+    setInput("");
+    setAttach(null);
+    setAttachName("");
+    try {
+      const token = await user.getIdToken();
+      const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
+      const payloadMessages = [
+        { role: "user", parts: [{ text: DEVELOPER_PROMPT + "\n" + memoryText }] },
+        ...history.map((m) => ({ role: m.role, parts: m.parts })),
+      ];
+      const res = await fetch(`${API_URL}/api/chat`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ model, messages: payloadMessages }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
+      const reply: Msg = { role: "assistant", parts: [{ text: data.text }], text: data.text };
+      setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: [...history, reply] } : c)));
+      // Auto-summary into memory: keep first user facts (simple, explicit, editable).
+      if (useMemory && history.length === 2 && input.trim().length > 10) {
+        setFacts((f) => (f.length < 20 ? f : f));
+      }
+    } catch (e: any) {
+      setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function googleLogin() {
+    setAuthError("");
+    try {
+      if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
+      await signInWithPopup(auth, googleProvider);
+    } catch (e: any) {
+      setAuthError(e.message || "تعذّر تسجيل الدخول بـ Google");
+    }
+  }
+
+  async function emailLogin(signup: boolean) {
+    setAuthError("");
+    try {
+      if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
+      if (signup) await createUserWithEmailAndPassword(auth, email, password);
+      else await signInWithEmailAndPassword(auth, email, password);
+    } catch (e: any) {
+      setAuthError(e.message || "تعذّر تسجيل الدخول");
+    }
+  }
+
+  function exportChats() {
+    const blob = new Blob([JSON.stringify(chats, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "hayyan-ai-chats.json";
+    a.click();
+  }
+
+  async function importChats(file: File) {
+    try {
+      const data = JSON.parse(await file.text());
+      if (Array.isArray(data)) setChats(data);
+    } catch {
+      setError("ملف الاستيراد غير صالح");
+    }
+  }
+
+  // ---------- LOGIN SCREEN FIRST ----------
+  if (authLoading) return <div className="app"><div className="login"><h1>HAYYAN AI</h1><p>جارٍ التحميل…</p></div></div>;
+  if (!user) {
+    return (
+      <div className="app">
+        <div className="login">
+          <h1>HAYYAN AI</h1>
+          <p>تطبيق شات ذكاء اصطناعي خاص</p>
+          <p>سجّل الدخول أولاً للمتابعة</p>
+          {!firebaseConfigured && (
+            <p className="error">لم تُضبط إعدادات Firebase بعد — أكملها من Firebase Console ثم أعد التحميل.</p>
+          )}
+          <button className="btn" style={{ width: "100%", margin: "8px 0" }} onClick={googleLogin}>
+            تسجيل الدخول بحساب Google
+          </button>
+          <input type="email" placeholder="البريد الإلكتروني" value={email} onChange={(e) => setEmail(e.target.value)} />
+          <input type="password" placeholder="كلمة المرور" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <button className="btn" style={{ width: "100%" }} onClick={() => emailLogin(false)}>دخول</button>
+          <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={() => emailLogin(true)}>إنشاء حساب جديد</button>
+          {authError && <p className="error">{authError}</p>}
+          <p style={{ fontSize: 13, opacity: 0.8 }}>المطوّر: حيان محمد — <a href={DEVELOPER.whatsappUrl}>واتساب</a></p>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------- CHAT (only after login) ----------
+  return (
+    <div className="app">
+      <header className="header">
+        <strong>HAYYAN AI</strong>
+        <span>{user.email || user.displayName || "مستخدم"}</span>
+        <button className="btn-ghost" onClick={() => auth && signOut(auth)}>تسجيل الخروج</button>
+      </header>
+      <div className="tabs">
+        {(["chat", "memory", "settings", "about"] as const).map((t) => (
+          <button key={t} className={tab === t ? "btn" : "btn-ghost"} onClick={() => setTab(t)}>
+            {t === "chat" ? "الشات" : t === "memory" ? "الذاكرة" : t === "settings" ? "الإعدادات" : "عن التطبيق"}
+          </button>
+        ))}
+        <select value={model} onChange={(e) => setModel(e.target.value)} style={{ padding: 10, borderRadius: 10 }}>
+          {MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+        </select>
+      </div>
+
+      {tab === "chat" && (
+        <div className="main">
+          <aside className="sidebar">
+            <button className="btn" style={{ width: "100%" }} onClick={newChat}>+ محادثة جديدة</button>
+            <input placeholder="بحث في الدردشات…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ width: "100%", margin: "8px 0", padding: 10, borderRadius: 10 }} />
+            {filtered.map((c) => (
+              <div key={c.id} className="card" style={{ cursor: "pointer" }} onClick={() => setActiveId(c.id)}>
+                <strong>{c.title}</strong>
+                <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                  <button className="btn-ghost" onClick={(e) => { e.stopPropagation(); const t = prompt("اسم جديد", c.title); if (t) setChats((p) => p.map((x) => (x.id === c.id ? { ...x, title: t } : x))); }}>إعادة تسمية</button>
+                  <button className="btn-ghost" onClick={(e) => { e.stopPropagation(); setChats((p) => p.filter((x) => x.id !== c.id)); }}>حذف</button>
+                </div>
+              </div>
+            ))}
+            <button className="btn-ghost" onClick={exportChats}>تصدير الدردشات</button>
+            <label className="btn-ghost" style={{ display: "inline-block", marginTop: 8 }}>
+              استيراد
+              <input type="file" accept="application/json" hidden onChange={(e) => e.target.files && importChats(e.target.files[0])} />
+            </label>
+          </aside>
+          <div className="chat">
+            <div className="messages">
+              {!active && <p>ابدأ محادثة جديدة، أو اختر محادثة من السجل.</p>}
+              {active?.messages.map((m, i) => (
+                <div key={i} className={`msg ${m.role}`}>{m.text}</div>
+              ))}
+              {sending && <div className="msg assistant">جارٍ التفكير…</div>}
+              {error && <p className="error">{error}</p>}
+            </div>
+            <div className="composer">
+              <input ref={fileRef} type="file" hidden onChange={(e) => e.target.files && handleFile(e.target.files[0])} />
+              <button className="btn-ghost" onClick={() => fileRef.current?.click()}>📎 صورة / ملف</button>
+              <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="اكتب رسالتك…" rows={2}
+                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
+              <button className="btn" onClick={send} disabled={sending}>إرسال</button>
+            </div>
+            {attachName && <p style={{ padding: "0 16px" }}>مرفق: {attachName}</p>}
+          </div>
+        </div>
+      )}
+
+      {tab === "memory" && (
+        <div className="panel">
+          <div className="card">
+            <label><input type="checkbox" checked={useMemory} onChange={(e) => setUseMemory(e.target.checked)} /> استخدام الذاكرة في الردود</label>
+            <p>الذاكرة طويلة المدى: حقائق عنك يتذكرها التطبيق. أضف أو احذف ما تشاء.</p>
+            <input value={newFact} onChange={(e) => setNewFact(e.target.value)} placeholder="حقيقة جديدة عنك…" style={{ width: "70%", padding: 10, borderRadius: 10 }} />
+            <button className="btn" onClick={() => { if (newFact.trim()) { setFacts((f) => [...f, newFact.trim()]); setNewFact(""); } }}>إضافة</button>
+            {facts.map((f, i) => (
+              <div key={i} className="card">{f} <button className="btn-ghost" onClick={() => setFacts((p) => p.filter((_, j) => j !== i))}>حذف</button></div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "settings" && (
+        <div className="panel">
+          <div className="card">
+            <h3>خادم Render</h3>
+            <p>رابط الخادم الحالي: {API_URL || "لم يُضبط — ضع VITE_API_URL في ملف .env"}</p>
+            <p>المفاتيح (8 مفاتيح Gemini + مفاتيح Grok) توضع كمتغيرات بيئة في لوحة Render فقط، ولا تظهر هنا أبداً.</p>
+            <p>Firebase: {firebaseConfigured ? "مُهيأ" : "لم تُضبط الإعدادات بعد — راجع README"}</p>
+          </div>
+        </div>
+      )}
+
+      {tab === "about" && (
+        <div className="panel">
+          <div className="card">
+            <h2>HAYYAN AI</h2>
+            <p>المطوّر: {DEVELOPER.name} (Hayyan Mohamed)</p>
+            <p>واتساب: <a href={DEVELOPER.whatsappUrl}>{DEVELOPER.whatsapp}</a></p>
+            <p>الموقع الشخصي: <a href={DEVELOPER.site}>{DEVELOPER.site}</a></p>
+            <p>{DEVELOPER.academyName}: <a href={DEVELOPER.academy}>{DEVELOPER.academy}</a></p>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

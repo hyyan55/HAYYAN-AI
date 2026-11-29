@@ -153,6 +153,37 @@ input, textarea, select { font-family: inherit; }
 }
 .btn-google:hover { background: #f8f9fa; }
 .btn-google svg { flex: none; }
+/* Login / signup switch: a segmented control so the two modes are
+   unmistakably different. Active tab is a solid blue pill, the other
+   is quiet grey text on the track. */
+.auth-tabs {
+  display: flex;
+  gap: 4px;
+  width: 100%;
+  margin: 4px 0 2px;
+  padding: 4px;
+  background: #f1f4f9;
+  border: 1px solid #e6e9f0;
+  border-radius: 14px;
+}
+.auth-tab {
+  flex: 1;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: #5b6b8c;
+  font-family: "Cairo", sans-serif;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 11px 8px;
+  cursor: pointer;
+}
+.auth-tab.active {
+  background: #2878e8;
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(40, 120, 232, 0.35);
+}
 .divider {
   display: flex;
   align-items: center;

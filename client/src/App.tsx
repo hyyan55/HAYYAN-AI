@@ -206,6 +206,11 @@ export default function App() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [personName, setPersonName] = useState("");
+  // Login vs signup are two separate modes now (2026-11-29 21:12 CAT:
+  // Hayyan asked for a clear difference between them). The old screen
+  // showed the name field and both actions stacked together, so a
+  // user could not tell which one they were doing.
+  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
   const [authError, setAuthError] = useState("");
   const [authInfo, setAuthInfo] = useState("");
   const [verifyMsg, setVerifyMsg] = useState("");
@@ -829,7 +834,7 @@ export default function App() {
             <h1>HAYYAN AI</h1>
             <div className="gold-line" />
             <p className="subtitle">تطبيق شات ذكاء اصطناعي خاص</p>
-            <p className="hint">سجّل الدخول أولاً للمتابعة</p>
+            <p className="hint">{authMode === "login" ? "سجّل الدخول أولاً للمتابعة" : "أنشئ حسابك أولاً للمتابعة"}</p>
             {!firebaseConfigured && (
               <p className="error">لم تُضبط إعدادات Firebase بعد — أكملها من Firebase Console ثم أعد التحميل.</p>
             )}
@@ -843,12 +848,27 @@ export default function App() {
               تسجيل الدخول بحساب Google
             </button>
             <div className="divider">أو</div>
-            <input type="text" placeholder="اسمك (يظهر فوق بدل الإيميل)" value={personName} onChange={(e) => setPersonName(e.target.value)} />
+            {/* Login / signup switch: the two modes show different
+               fields and a different main button, so the user always
+               knows which one they are doing. Switching clears any
+               stale error/info from the other mode. */}
+            <div className="auth-tabs" role="tablist">
+              <button type="button" role="tab" aria-selected={authMode === "login"} className={`auth-tab${authMode === "login" ? " active" : ""}`} onClick={() => { setAuthMode("login"); setAuthError(""); setAuthInfo(""); }}>تسجيل الدخول</button>
+              <button type="button" role="tab" aria-selected={authMode === "signup"} className={`auth-tab${authMode === "signup" ? " active" : ""}`} onClick={() => { setAuthMode("signup"); setAuthError(""); setAuthInfo(""); }}>إنشاء حساب جديد</button>
+            </div>
+            {authMode === "signup" && (
+              <input type="text" placeholder="اسمك (يظهر فوق بدل الإيميل)" value={personName} onChange={(e) => setPersonName(e.target.value)} />
+            )}
             <input type="email" placeholder="البريد الإلكتروني" value={email} onChange={(e) => setEmail(e.target.value)} />
             <input type="password" placeholder="كلمة المرور" value={password} onChange={(e) => setPassword(e.target.value)} />
-            <button className="btn" style={{ width: "100%", marginTop: 4 }} onClick={() => emailLogin(false)}>دخول</button>
-            <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={resetPassword}>نسيت كلمة السر؟</button>
-            <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={() => emailLogin(true)}>إنشاء حساب جديد</button>
+            {authMode === "login" ? (
+              <>
+                <button className="btn" style={{ width: "100%", marginTop: 4 }} onClick={() => emailLogin(false)}>دخول</button>
+                <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={resetPassword}>نسيت كلمة السر؟</button>
+              </>
+            ) : (
+              <button className="btn" style={{ width: "100%", marginTop: 4 }} onClick={() => emailLogin(true)}>إنشاء الحساب</button>
+            )}
             {authError && <p className="error">{authError}</p>}
             {authInfo && <p className="info">{authInfo}</p>}
             <p className="developer">المطوّر: حيان محمد — <a href={DEVELOPER.whatsappUrl}>واتساب</a></p>

@@ -4,6 +4,7 @@ body {
   font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
   background: #070b16;
   color: #eef1f6;
+  overflow-x: hidden;
 }
 a { color: #d5b45c; }
 button { cursor: pointer; }
@@ -151,7 +152,8 @@ input, textarea, select { font-family: inherit; }
   position: fixed;
   top: 0;
   bottom: 0;
-  inset-inline-start: 0;
+  right: 0;
+  left: auto;
   width: min(320px, 85vw);
   background: #0b1220;
   border-inline-end: 1px solid rgba(213, 180, 92, 0.3);
@@ -163,7 +165,6 @@ input, textarea, select { font-family: inherit; }
   transition: transform 0.25s ease;
   overflow-y: auto;
 }
-[dir="rtl"] .drawer { transform: translateX(-105%); }
 .drawer.open { transform: translateX(0); }
 .drawer-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .drawer-top strong { font-family: Georgia, "Times New Roman", serif; letter-spacing: 3px; }

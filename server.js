@@ -2,16 +2,17 @@
 // Developer: Hayyan Mohamed — https://wa.me/249927309195
 // https://hayyanmohammed.onrender.com — https://boslaacademy.com
 //
-// THE KEYS ARE GROQ KEYS. Hayyan created all 8 at console.groq.com —
-// they are NOT Google Gemini keys and NOT xAI keys. The only provider
-// is Groq (https://api.groq.com/openai/v1/chat/completions,
-// OpenAI-compatible). Calling Google or xAI with these keys is what
-// failed all day. Keys live ONLY as Render env vars (GEMINI_API_KEY_1..8
-// — the historical name, they hold Groq keys — plus GROQ_API_KEY_* if
-// ever set). They are never hardcoded, never logged, and never returned
+// THE KEYS, verified from Render's Environment page 2026-11-29 13:17 CAT
+// (18 vars total): GEMINI_API_KEY_1..8 are GOOGLE keys from
+// aistudio.google.com/api-keys; GROK_API_KEY_1..8 are GROQ keys from
+// console.groq.com — the name says GROK but they are Groq keys, NOT xAI
+// keys (xAI is not used anywhere in this app; the old code sent Groq
+// keys to api.x.ai, which is why xAI answered "Incorrect API key").
+// Each provider is called ONLY with its own keys. Keys live only as
+// Render env vars, are never hardcoded, never logged, and never returned
 // to the client. The frontend calls POST /api/chat-stream with a Firebase
-// ID token; this server verifies the token, then streams from Groq,
-// racing the two models so the first token wins.
+// ID token; this server verifies the token, then streams from Groq and
+// Gemini in parallel — first token wins.
 
 import express from "express";
 import cors from "cors";
@@ -37,8 +38,17 @@ function keysFromEnv(prefix) {
   }
   return out;
 }
-const GROQ_KEYS = [...new Set([...keysFromEnv("GEMINI_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
+const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
+// Groq keys live under the name GROK_API_KEY_* in Render (see header);
+// GROQ_API_KEY_* is also read if ever set.
+const GROQ_KEYS = [...new Set([...keysFromEnv("GROK_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
 
+const GEMINI_MODELS = {
+  // 2.5 models are restricted to projects that used them before Sep 2026;
+  // new keys get 404 "no longer available to new users". Current models:
+  "gemini-3.8-flash": "gemini-3.8-flash",
+  "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
+};
 const GROQ_MODELS = {
   // Groq (api.groq.com, OpenAI-compatible), LPU inference, first token
   // in well under a second. Free tier: 30 RPM / 14,400 RPD per model.
@@ -86,6 +96,36 @@ async function callGroq(key, model, messages) {
   return data.choices?.[0]?.message?.content || "";
 }
 
+async function callGemini(key, model, messages) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
+  const contents = messages.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: m.parts,
+  }));
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    // A hanging model must never block the chain: 30s, then the next
+    // key / model is tried. Fast and strong means fast first.
+    signal: AbortSignal.timeout(30000),
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
+      contents,
+    }),
+  });
+  if (!res.ok) {
+    // Keep the provider's own error text (truncated) so the next failure
+    // can be diagnosed from the logs instead of guessing from the status.
+    const body = await res.text().catch(() => "");
+    const err = new Error(`Gemini ${res.status}`);
+    err.status = res.status;
+    err.detail = body.slice(0, 300);
+    throw err;
+  }
+  const data = await res.json();
+  return data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+}
+
 async function tryKeys(keys, fn) {
   // Try at most 3 keys per model: if 3 fail, the model is unusable right
   // now and waiting on all 8 would only make the reply slower.
@@ -109,11 +149,12 @@ async function tryKeys(keys, fn) {
   throw lastError || new Error("No API keys configured");
 }
 
-// Groq is the only provider (see the keys note above): the two models
-// race, first token wins.
+// Fast first, strong second. Each provider is tried with its own keys.
 const AUTO_ORDER = [
-  { model: "llama-3.3-70b-versatile", provider: "groq" },
   { model: "llama-3.1-8b-instant", provider: "groq" },
+  { model: "llama-3.3-70b-versatile", provider: "groq" },
+  { model: "gemini-3.8-flash", provider: "gemini" },
+  { model: "gemini-3.5-flash-lite", provider: "gemini" },
 ];
 
 // Parse a provider SSE response into JSON objects, one per "data:" event.
@@ -212,31 +253,70 @@ async function streamGroq(key, model, messages, onToken, extraSignal) {
   if (!gotToken) throw new Error("Groq sent no tokens");
 }
 
-// Race the two Groq models in parallel: the first token wins and the
-// loser is aborted immediately. Latency becomes the FASTER of the two
-// models instead of one timeout burned before trying the next. Every
+// Stream from Gemini: calls onToken for every text chunk. Throws before
+// the first token if the model/key fails, so the caller can fall through
+// to the next model. A model that sends nothing in 30s is abandoned.
+async function streamGemini(key, model, messages, onToken, extraSignal) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
+  const contents = messages.map((m) => ({
+    role: m.role === "assistant" ? "model" : "user",
+    parts: m.parts,
+  }));
+  const controller = new AbortController();
+  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
+  let gotToken = false;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      signal: combineSignals([controller.signal, extraSignal]),
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
+        contents,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      const err = new Error(`Gemini ${res.status}`);
+      err.status = res.status;
+      err.detail = body.slice(0, 300);
+      throw err;
+    }
+    for await (const obj of sseObjects(res)) {
+      const text = obj.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
+      if (text) {
+        if (!gotToken) {
+          gotToken = true;
+          clearTimeout(firstTokenTimer);
+        }
+        onToken(text);
+      }
+    }
+  } finally {
+    clearTimeout(firstTokenTimer);
+  }
+  if (!gotToken) throw new Error("Gemini sent no tokens");
+}
+
+// Race a list of attempts in parallel: the first token wins and the
+// losers are aborted immediately. Latency becomes the FASTER of the
+// attempts instead of one timeout burned before trying the next. Every
 // attempt failure is logged with its duration, so the next diagnosis
 // needs one log read instead of guessing.
-async function streamGroqRace(messages, onToken) {
-  const keys = GROQ_KEYS.slice(0, 2);
-  if (!keys.length) throw new Error("No Groq keys configured");
-  const attempts = [
-    { model: "llama-3.3-70b-versatile", key: keys[0] },
-    { model: "llama-3.1-8b-instant", key: keys[1] || keys[0] },
-  ];
+async function streamRace(attempts, messages, onToken) {
   const controllers = attempts.map(() => new AbortController());
   const start = Date.now();
   let winner = -1;
   let lastError = null;
   const runs = attempts.map((att, i) =>
-    streamGroq(
+    att.fn(
       att.key,
       att.model,
       messages,
       (t) => {
         if (winner === -1) {
           winner = i;
-          // Abort the loser the moment the winner's first token arrives.
+          // Abort the losers the moment the winner's first token arrives.
           controllers.forEach((c, j) => {
             if (j !== i) c.abort();
           });
@@ -248,7 +328,7 @@ async function streamGroqRace(messages, onToken) {
       () => ({ ok: true, model: att.model }),
       (e) => {
         lastError = e;
-        console.error("stream attempt", att.model, `${Date.now() - start}ms`, e.status || "", e.message, e.detail || "");
+        console.error("stream attempt", att.provider, att.model, `${Date.now() - start}ms`, e.status || "", e.message, e.detail || "");
         return { ok: false, model: att.model };
       },
     ),
@@ -264,18 +344,35 @@ async function streamGroqRace(messages, onToken) {
     if (i === winner) resolveWinnerDone();
   }));
   await Promise.race([winnerDone, Promise.all(runs)]);
-  if (winner !== -1) return { provider: "groq", model: attempts[winner].model };
-  throw lastError || new Error("No Groq keys configured");
+  if (winner !== -1) return { provider: attempts[winner].provider, model: attempts[winner].model };
+  throw lastError || new Error("No API keys configured");
 }
 
 // Try the auto chain as a stream: the first model/key that produces a
-// token wins, and its tokens are forwarded immediately. If a stream dies
-// after some tokens were already sent, the partial reply is kept.
+// token wins, and its tokens are forwarded immediately. Round 1 races
+// the fastest of each provider; if both fail, round 2 races the second
+// model of each provider with a different key. If a stream dies after
+// some tokens were already sent, the partial reply is kept.
 async function streamAuto(messages, onToken) {
-  if (!GROQ_KEYS.length) throw new Error("No Groq keys configured");
   const start = Date.now();
-  const info = await streamGroqRace(messages, onToken);
-  console.log("stream race won by", info.model, `${Date.now() - start}ms`);
+  const round1 = [];
+  if (GROQ_KEYS[0]) round1.push({ provider: "groq", model: "llama-3.1-8b-instant", key: GROQ_KEYS[0], fn: streamGroq });
+  if (GEMINI_KEYS[0]) round1.push({ provider: "gemini", model: "gemini-3.8-flash", key: GEMINI_KEYS[0], fn: streamGemini });
+  if (round1.length) {
+    try {
+      const info = await streamRace(round1, messages, onToken);
+      console.log("stream race won by", info.provider, info.model, `${Date.now() - start}ms`);
+      return info;
+    } catch (e) {
+      console.error("stream round 1 failed", e.status || "", e.message);
+    }
+  }
+  const round2 = [];
+  if (GROQ_KEYS[1]) round2.push({ provider: "groq", model: "llama-3.3-70b-versatile", key: GROQ_KEYS[1], fn: streamGroq });
+  if (GEMINI_KEYS[1]) round2.push({ provider: "gemini", model: "gemini-3.5-flash-lite", key: GEMINI_KEYS[1], fn: streamGemini });
+  if (!round2.length) throw new Error("No API keys configured");
+  const info = await streamRace(round2, messages, onToken);
+  console.log("stream race won by", info.provider, info.model, `${Date.now() - start}ms`);
   return info;
 }
 
@@ -352,10 +449,10 @@ app.post("/api/chat", async (req, res) => {
     if (model === "auto" || !model) {
       let lastError = null;
       for (const cand of AUTO_ORDER) {
-        const keys = GROQ_KEYS;
+        const keys = cand.provider === "gemini" ? GEMINI_KEYS : GROQ_KEYS;
         if (!keys.length) continue;
         try {
-          const r = await tryKeys(keys, (k) => callGroq(k, cand.model, messages));
+          const r = await tryKeys(keys, (k) => (cand.provider === "gemini" ? callGemini(k, cand.model, messages) : callGroq(k, cand.model, messages)));
           result = { text: r.text, provider: cand.provider, model: cand.model, keyIndex: r.keyIndex };
           break;
         } catch (e) {
@@ -370,6 +467,11 @@ app.post("/api/chat", async (req, res) => {
         return res.status(500).json({ error: "لم تُضبط أي مفاتيح في Render" });
       }
       return res.json({ text: result.text, provider: result.provider, model: result.model, keyIndex: result.keyIndex, uid });
+    }
+    if (GEMINI_MODELS[model]) {
+      if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
+      result = await tryKeys(GEMINI_KEYS, (k) => callGemini(k, GEMINI_MODELS[model], messages));
+      return res.json({ text: result.text, provider: "gemini", model, keyIndex: result.keyIndex, uid });
     }
     if (GROQ_MODELS[model]) {
       if (!GROQ_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Groq في Render" });

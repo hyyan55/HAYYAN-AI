@@ -518,7 +518,7 @@ export default function App() {
               <div className="empty-chat">
                 <div className="empty-mark-blink">
                   <img src="/hayyan-ai-chat-icon.png" className="empty-mark-img" alt="HAYYAN AI" />
-                  <img src="/hayyan-ai-chat-icon-closed.png" className="empty-mark-img empty-mark-closed" alt="" aria-hidden="true" />
+                  <img src="/hayyan-ai-chat-icon-wink.png" className="empty-mark-img empty-mark-wink" alt="" aria-hidden="true" />
                 </div>
                 <h2>أهلاً {user.displayName || "بك"}، كيف أقدر أساعدك؟</h2>
                 <p>اسأل عن أي شيء — شرح، كتابة، ترجمة، أفكار، أو نقاش مفتوح.</p>

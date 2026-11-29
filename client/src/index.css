@@ -336,10 +336,12 @@ input, textarea, select { font-family: inherit; }
   margin-bottom: 18px;
   filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.35));
 }
-/* ---------- Empty-chat robot: blinks + floats gently ---------- */
-/* The closed-eyes frame is stacked exactly on top of the open-eyes
-   icon and flashes visible for ~0.14s every ~4.5s, so the robot
-   blinks. The whole mark also floats slowly, like the login logo. */
+/* ---------- Empty-chat robot: winks smoothly + floats gently ---------- */
+/* The wink frame (one eye closed) is stacked exactly on top of the
+   open-eyes icon and fades in and out smoothly — ~0.2s to close,
+   a brief hold, ~0.2s to open again — once every ~5s, so the robot
+   winks instead of blinking. The whole mark also floats slowly,
+   like the login logo. */
 .empty-mark-blink {
   position: relative;
   width: 76px;
@@ -352,17 +354,18 @@ input, textarea, select { font-family: inherit; }
   inset: 0;
   margin-bottom: 0;
 }
-.empty-mark-closed {
+.empty-mark-wink {
   opacity: 0;
   filter: none;
-  animation: robot-blink 4.5s ease-in-out infinite;
+  animation: robot-wink 5s ease-in-out infinite;
 }
-@keyframes robot-blink {
-  0%, 91%, 100% { opacity: 0; }
-  93.5%, 96.5% { opacity: 1; }
+@keyframes robot-wink {
+  0%, 86%, 100% { opacity: 0; }
+  90%, 93% { opacity: 1; }
+  97% { opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .empty-mark-blink, .empty-mark-closed { animation: none; }
+  .empty-mark-blink, .empty-mark-wink { animation: none; }
 }
 .msg { max-width: 82%; padding: 10px 14px; border-radius: 20px; line-height: 1.85; font-size: 15px; font-weight: 500; }
 .msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; }

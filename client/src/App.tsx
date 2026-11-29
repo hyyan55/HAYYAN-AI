@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createUserWithEmailAndPassword,
   getRedirectResult,
+  GoogleAuthProvider,
   onAuthStateChanged,
   sendEmailVerification,
   sendPasswordResetEmail,
+  signInWithCredential,
   signInWithEmailAndPassword,
   signInWithPopup,
-  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -703,12 +704,25 @@ export default function App() {
     setAuthInfo("");
     try {
       if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
-      // Inside the Android app (Capacitor WebView) popups do not work,
-      // so sign in with a full-page redirect instead. On the web the
-      // popup is kept as-is.
-      if ((window as any).Capacitor) await signInWithRedirect(auth, googleProvider);
-      else await signInWithPopup(auth, googleProvider);
+      if ((window as any).Capacitor) {
+        // Inside the Android app: native Google sign-in through the
+        // Capacitor Firebase plugin. Android's own account picker
+        // (Credential Manager) opens INSIDE the app — the user picks
+        // one of his Google accounts and is signed in at once, with
+        // no browser and no redirect. The Google ID token is then
+        // bridged into the web Firebase SDK, so the rest of the app
+        // (auth state, backend token) works exactly as on the web.
+        const { FirebaseAuthentication } = await import("@capacitor-firebase/authentication");
+        const result = await FirebaseAuthentication.signInWithGoogle();
+        const idToken = result?.credential?.idToken;
+        if (!idToken) throw new Error("تعذّر الحصول على رمز Google — جرّب مرة أخرى");
+        await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+      } else {
+        await signInWithPopup(auth, googleProvider);
+      }
     } catch (e: any) {
+      // Closing the account picker is a choice, not an error.
+      if (typeof e?.message === "string" && /cancel/i.test(e.message)) { setAuthError(""); return; }
       setAuthError(friendlyAuthError(e));
     }
   }

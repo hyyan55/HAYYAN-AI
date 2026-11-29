@@ -103,9 +103,39 @@ jobs:
           fi
           mkdir -p "$HOME/.android"
           cp client/debug.keystore "$HOME/.android/debug.keystore"
+          # Prove the right key is in place: print its SHA-1. It must
+          # be 1F:46:30:2D:B9:86:C4:F3:BC:99:97:6B:3F:0C:1D:66:D3:71:08:68
+          # (the SHA-1 registered in Firebase).
+          keytool -list -v -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey | grep -i "SHA1"
       - name: Build debug APK
         working-directory: client/android
-        run: ./gradlew assembleDebug --stacktrace
+        # The copy above alone did NOT work: runs 12 and 14 signed the
+        # debug APK with fresh runner keys (SHA-1 5edd5d77… / af7cbc15…)
+        # even though the fixed keystore was copied to ~/.android.
+        # Force the signer with AGP's injected signing properties, so
+        # the debug build uses this keystore no matter what the default
+        # debug-keystore lookup finds.
+        run: |
+          ./gradlew assembleDebug --stacktrace \
+            -Pandroid.injected.signing.store.file="$HOME/.android/debug.keystore" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey \
+            -Pandroid.injected.signing.key.password=android
+
+      # The debug APK MUST be signed with the fixed debug key (SHA-1
+      # 1F:46:30:2D:…) registered in Firebase — otherwise native Google
+      # sign-in fails on every fresh download. Fail the job loudly if
+      # the signer is wrong, instead of publishing a broken APK.
+      - name: Verify debug APK signer
+        run: |
+          APK=client/android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK"
+          SIGNER=$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$APK" | grep -i "SHA-1 digest" | head -1 | awk '{print $NF}')
+          echo "APK signer SHA-1: $SIGNER"
+          if [ "$SIGNER" != "1f46302db986c4f3bc99976b3f0c1d66d3710868" ]; then
+            echo "ERROR: debug APK is NOT signed with the fixed debug key (expected SHA-1 1F:46:30:2D:B9:86:C4:F3:BC:99:97:6B:3F:0C:1D:66:D3:71:08:68)"
+            exit 1
+          fi
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

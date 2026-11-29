@@ -198,28 +198,29 @@ input, textarea, select { font-family: inherit; }
    no matter how wide the button on the other side is. */
 .brand { text-align: center; }
 /* Header new-chat button: replaces the user-name chip that used to
-   sit here. Same action as the drawer's "محادثة جديدة". Kept compact
-   on purpose (2026-11-29: Hayyan asked for it a bit smaller). */
+   sit here. Same action as the drawer's "محادثة جديدة". 2026-11-29
+   19:51: Hayyan said the solid blue pill crowded the centered brand
+   and its shape didn't suit — restyled as a light outline button so
+   the brand has room to breathe. */
 .header-new {
   flex: none;
   justify-self: end;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  background: #2878e8;
-  color: #ffffff;
-  border: 0;
+  gap: 4px;
+  background: transparent;
+  color: #2878e8;
+  border: 1.5px solid #2878e8;
   border-radius: 999px;
   font-family: "Cairo", sans-serif;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   line-height: 1;
-  padding: 7px 11px;
+  padding: 6px 10px;
   cursor: pointer;
-  box-shadow: 0 2px 8px rgba(40, 120, 232, 0.35);
   white-space: nowrap;
 }
-.header-new:hover { background: #1f68c9; }
+.header-new:hover { background: #eaf2fe; }
 .header-new:active { transform: scale(0.97); }
 .header-new svg { flex: none; }
 /* ---------- Drawer ---------- */

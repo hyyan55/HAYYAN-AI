@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: hayyan-ai
+    name: hayyan-ai-api
     env: node
     plan: free
     buildCommand: npm install

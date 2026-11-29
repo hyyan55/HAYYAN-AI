@@ -9,7 +9,7 @@ import {
   type User,
 } from "firebase/auth";
 import { auth, firebaseConfigured, googleProvider } from "./firebase";
-import { API_URL, DEVELOPER, MODELS } from "./config";
+import { API_URL, DEVELOPER } from "./config";
 
 type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
 type Msg = { role: "user" | "assistant"; parts: Part[]; text: string };
@@ -42,15 +42,17 @@ export default function App() {
     });
   }, []);
 
-  // ---------- State (per-user, keyed by Firebase UID) ----------
+  // ---------- State: per-user only, keyed by Firebase UID ----------
+  // Each user sees ONLY their own chats and memory. Nothing is shared
+  // between users: the key always includes this user's UID.
   const storeKey = (suffix: string) => (user ? `hayyan-ai:${user.uid}:${suffix}` : `hayyan-ai:anon:${suffix}`);
   const [chats, setChats] = useState<Chat[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
-  const [model, setModel] = useState("gemini-2.5-flash");
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState<"chat" | "memory" | "settings" | "about">("chat");
+  const [view, setView] = useState<"chat" | "memory" | "settings" | "about">("chat");
+  const [drawer, setDrawer] = useState(false);
   const [facts, setFacts] = useState<string[]>([]);
   const [newFact, setNewFact] = useState("");
   const [useMemory, setUseMemory] = useState(true);
@@ -88,7 +90,19 @@ export default function App() {
     const c: Chat = { id: uid(), title: "محادثة جديدة", messages: [], updatedAt: Date.now() };
     setChats((p) => [c, ...p]);
     setActiveId(c.id);
-    setTab("chat");
+    setView("chat");
+    setDrawer(false);
+  }
+
+  function openChat(id: string) {
+    setActiveId(id);
+    setView("chat");
+    setDrawer(false);
+  }
+
+  function go(v: "memory" | "settings" | "about") {
+    setView(v);
+    setDrawer(false);
   }
 
   async function handleFile(file: File) {
@@ -129,21 +143,24 @@ export default function App() {
     setAttachName("");
     try {
       const token = await user.getIdToken();
+      // This user's own memory only, sent with every request so the
+      // models understand this person — never another user's memory.
       const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
       const payloadMessages = [
         { role: "user", parts: [{ text: DEVELOPER_PROMPT + "\n" + memoryText }] },
         ...history.map((m) => ({ role: m.role, parts: m.parts })),
       ];
+      // No model choice in the UI: the server picks automatically and
+      // falls through to the next model when one fails or is exhausted.
       const res = await fetch(`${API_URL}/api/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ model, messages: payloadMessages }),
+        body: JSON.stringify({ model: "auto", messages: payloadMessages }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
       const reply: Msg = { role: "assistant", parts: [{ text: data.text }], text: data.text };
       setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: [...history, reply] } : c)));
-      // Auto-summary into memory: keep first user facts (simple, explicit, editable).
       if (useMemory && history.length === 2 && input.trim().length > 10) {
         setFacts((f) => (f.length < 20 ? f : f));
       }
@@ -246,106 +263,122 @@ export default function App() {
   return (
     <div className="app">
       <header className="header">
-        <strong>HAYYAN AI</strong>
-        <span>{user.displayName || "مستخدم"}</span>
-        <button className="btn-ghost" onClick={() => auth && signOut(auth)}>تسجيل الخروج</button>
+        <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
+        <strong className="brand">HAYYAN AI</strong>
+        <span className="user-chip">{user.displayName || "مستخدم"}</span>
       </header>
+
+      {drawer && <div className="backdrop" onClick={() => setDrawer(false)} />}
+      <aside className={`drawer ${drawer ? "open" : ""}`}>
+        <div className="drawer-top">
+          <strong>HAYYAN AI</strong>
+          <button className="btn-ghost" onClick={() => setDrawer(false)}>✕</button>
+        </div>
+        <button className="btn drawer-new" onClick={newChat}>+ محادثة جديدة</button>
+        <input className="drawer-search" placeholder="بحث في الدردشات…" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <div className="drawer-section">الدردشات</div>
+        <div className="drawer-list">
+          {filtered.length === 0 && <p className="drawer-empty">لا توجد محادثات بعد.</p>}
+          {filtered.map((c) => (
+            <div key={c.id} className={`drawer-item ${c.id === activeId ? "active" : ""}`} onClick={() => openChat(c.id)}>
+              <span className="drawer-item-title">{c.title}</span>
+              <span className="drawer-item-actions">
+                <button onClick={(e) => { e.stopPropagation(); const t = prompt("اسم جديد", c.title); if (t) setChats((p) => p.map((x) => (x.id === c.id ? { ...x, title: t } : x))); }}>✎</button>
+                <button onClick={(e) => { e.stopPropagation(); setChats((p) => p.filter((x) => x.id !== c.id)); }}>🗑</button>
+              </span>
+            </div>
+          ))}
+        </div>
+        <div className="drawer-section">أدوات</div>
+        <button className="drawer-link" onClick={() => go("memory")}>الذاكرة</button>
+        <button className="drawer-link" onClick={() => go("settings")}>الإعدادات</button>
+        <button className="drawer-link" onClick={() => go("about")}>عن التطبيق</button>
+        <button className="drawer-link" onClick={exportChats}>تصدير الدردشات</button>
+        <label className="drawer-link">
+          استيراد الدردشات
+          <input type="file" accept="application/json" hidden onChange={(e) => e.target.files && importChats(e.target.files[0])} />
+        </label>
+        <div className="drawer-footer">
+          <span>{user.displayName || "مستخدم"}</span>
+          <button className="btn-ghost" onClick={() => auth && signOut(auth)}>تسجيل الخروج</button>
+        </div>
+      </aside>
+
       {!user.displayName && (
-        <div className="panel" style={{ paddingBottom: 0 }}>
-          <div className="card" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            <span>ما اسمك؟</span>
-            <input value={personName} onChange={(e) => setPersonName(e.target.value)} placeholder="اكتب اسمك هنا…" style={{ flex: 1, minWidth: 160, padding: 10, borderRadius: 10 }} />
-            <button className="btn" onClick={saveName}>حفظ الاسم</button>
-          </div>
+        <div className="name-prompt">
+          <span>ما اسمك؟</span>
+          <input value={personName} onChange={(e) => setPersonName(e.target.value)} placeholder="اكتب اسمك هنا…" />
+          <button className="btn" onClick={saveName}>حفظ الاسم</button>
         </div>
       )}
-      <div className="tabs">
-        {(["chat", "memory", "settings", "about"] as const).map((t) => (
-          <button key={t} className={tab === t ? "btn" : "btn-ghost"} onClick={() => setTab(t)}>
-            {t === "chat" ? "الشات" : t === "memory" ? "الذاكرة" : t === "settings" ? "الإعدادات" : "عن التطبيق"}
-          </button>
-        ))}
-        <select value={model} onChange={(e) => setModel(e.target.value)} style={{ padding: 10, borderRadius: 10 }}>
-          {MODELS.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
-        </select>
-      </div>
 
-      {tab === "chat" && (
-        <div className="main">
-          <aside className="sidebar">
-            <button className="btn" style={{ width: "100%" }} onClick={newChat}>+ محادثة جديدة</button>
-            <input placeholder="بحث في الدردشات…" value={search} onChange={(e) => setSearch(e.target.value)} style={{ width: "100%", margin: "8px 0", padding: 10, borderRadius: 10 }} />
-            {filtered.map((c) => (
-              <div key={c.id} className="card" style={{ cursor: "pointer" }} onClick={() => setActiveId(c.id)}>
-                <strong>{c.title}</strong>
-                <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                  <button className="btn-ghost" onClick={(e) => { e.stopPropagation(); const t = prompt("اسم جديد", c.title); if (t) setChats((p) => p.map((x) => (x.id === c.id ? { ...x, title: t } : x))); }}>إعادة تسمية</button>
-                  <button className="btn-ghost" onClick={(e) => { e.stopPropagation(); setChats((p) => p.filter((x) => x.id !== c.id)); }}>حذف</button>
-                </div>
+      {view === "chat" && (
+        <main className="chat-main">
+          <div className="messages">
+            {!active && (
+              <div className="empty-chat">
+                <h2>مرحباً، {user.displayName || "بك"}</h2>
+                <p>اسأل أي شيء، وسأرد عليك.</p>
               </div>
+            )}
+            {active?.messages.map((m, i) => (
+              <div key={i} className={`msg ${m.role}`}>{m.text}</div>
             ))}
-            <button className="btn-ghost" onClick={exportChats}>تصدير الدردشات</button>
-            <label className="btn-ghost" style={{ display: "inline-block", marginTop: 8 }}>
-              استيراد
-              <input type="file" accept="application/json" hidden onChange={(e) => e.target.files && importChats(e.target.files[0])} />
-            </label>
-          </aside>
-          <div className="chat">
-            <div className="messages">
-              {!active && <p>ابدأ محادثة جديدة، أو اختر محادثة من السجل.</p>}
-              {active?.messages.map((m, i) => (
-                <div key={i} className={`msg ${m.role}`}>{m.text}</div>
-              ))}
-              {sending && <div className="msg assistant">جارٍ التفكير…</div>}
-              {error && <p className="error">{error}</p>}
-            </div>
+            {sending && <div className="msg assistant">جارٍ التفكير…</div>}
+            {error && <p className="error">{error}</p>}
+          </div>
+          <div className="composer-wrap">
             <div className="composer">
               <input ref={fileRef} type="file" hidden onChange={(e) => e.target.files && handleFile(e.target.files[0])} />
-              <button className="btn-ghost" onClick={() => fileRef.current?.click()}>📎 صورة / ملف</button>
-              <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="اكتب رسالتك…" rows={2}
+              <button className="btn-ghost" onClick={() => fileRef.current?.click()}>📎</button>
+              <textarea value={input} onChange={(e) => setInput(e.target.value)} placeholder="اكتب رسالتك…" rows={1}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
               <button className="btn" onClick={send} disabled={sending}>إرسال</button>
             </div>
-            {attachName && <p style={{ padding: "0 16px" }}>مرفق: {attachName}</p>}
+            {attachName && <p className="attach-note">مرفق: {attachName}</p>}
           </div>
-        </div>
+        </main>
       )}
 
-      {tab === "memory" && (
-        <div className="panel">
+      {view === "memory" && (
+        <main className="panel">
           <div className="card">
+            <h3>الذاكرة</h3>
             <label><input type="checkbox" checked={useMemory} onChange={(e) => setUseMemory(e.target.checked)} /> استخدام الذاكرة في الردود</label>
-            <p>الذاكرة طويلة المدى: حقائق عنك يتذكرها التطبيق. أضف أو احذف ما تشاء.</p>
+            <p>الذاكرة طويلة المدى: حقائق عنك أنت وحدك يتذكرها التطبيق. كل شخص له ذاكرته الخاصة، ولا يرى أحد ذاكرة غيره.</p>
             <input value={newFact} onChange={(e) => setNewFact(e.target.value)} placeholder="حقيقة جديدة عنك…" style={{ width: "70%", padding: 10, borderRadius: 10 }} />
             <button className="btn" onClick={() => { if (newFact.trim()) { setFacts((f) => [...f, newFact.trim()]); setNewFact(""); } }}>إضافة</button>
             {facts.map((f, i) => (
               <div key={i} className="card">{f} <button className="btn-ghost" onClick={() => setFacts((p) => p.filter((_, j) => j !== i))}>حذف</button></div>
             ))}
           </div>
-        </div>
+        </main>
       )}
 
-      {tab === "settings" && (
-        <div className="panel">
+      {view === "settings" && (
+        <main className="panel">
           <div className="card">
-            <h3>خادم Render</h3>
-            <p>رابط الخادم الحالي: {API_URL || "لم يُضبط — ضع VITE_API_URL في ملف .env"}</p>
-            <p>المفاتيح (8 مفاتيح Gemini + مفاتيح Grok) توضع كمتغيرات بيئة في لوحة Render فقط، ولا تظهر هنا أبداً.</p>
+            <h3>الإعدادات</h3>
+            <p>الاسم الظاهر: {user.displayName || "لم يُضبط بعد"}</p>
+            <p>خادم Render: {API_URL || "لم يُضبط — ضع VITE_API_URL في ملف .env"}</p>
+            <p>النموذج: تلقائي — الخادم يختار أفضل نموذج متاح وينتقل للذي بعده عند الحاجة، من غير ما تختار.</p>
+            <p>المفاتيح توضع كمتغيرات بيئة في لوحة Render فقط، ولا تظهر هنا أبداً.</p>
             <p>Firebase: {firebaseConfigured ? "مُهيأ" : "لم تُضبط الإعدادات بعد — راجع README"}</p>
           </div>
-        </div>
+        </main>
       )}
 
-      {tab === "about" && (
-        <div className="panel">
+      {view === "about" && (
+        <main className="panel">
           <div className="card">
             <h2>HAYYAN AI</h2>
             <p>المطوّر: {DEVELOPER.name} (Hayyan Mohamed)</p>
             <p>واتساب: <a href={DEVELOPER.whatsappUrl}>{DEVELOPER.whatsapp}</a></p>
             <p>الموقع الشخصي: <a href={DEVELOPER.site}>{DEVELOPER.site}</a></p>
             <p>{DEVELOPER.academyName}: <a href={DEVELOPER.academy}>{DEVELOPER.academy}</a></p>
+            <p>كل مستخدم له دردشاته وذاكرته الخاصة، ولا يرى أحد بيانات غيره.</p>
           </div>
-        </div>
+        </main>
       )}
     </div>
   );

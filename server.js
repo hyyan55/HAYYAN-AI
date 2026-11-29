@@ -135,6 +135,38 @@ app.post("/api/chat", async (req, res) => {
     }
 
     let result;
+    // Auto mode (the only mode the UI uses): try the models in order,
+    // rotating keys inside each model, and move to the next model when
+    // one has no keys or fails with a retryable error. The models share
+    // the same request (and the user's memory, sent by the client), so
+    // they understand the person together instead of in isolation.
+    const AUTO_ORDER = [
+      { model: "gemini-2.5-flash", provider: "gemini" },
+      { model: "gemini-2.5-pro", provider: "gemini" },
+      { model: "grok-4", provider: "grok" },
+      { model: "grok-3", provider: "grok" },
+    ];
+    if (model === "auto" || !model) {
+      let lastError = null;
+      for (const cand of AUTO_ORDER) {
+        const keys = cand.provider === "gemini" ? GEMINI_KEYS : GROK_KEYS;
+        if (!keys.length) continue;
+        try {
+          const r = await tryKeys(keys, (k) => (cand.provider === "gemini" ? callGemini(k, cand.model, messages) : callGrok(k, cand.model, messages)));
+          result = { text: r.text, provider: cand.provider, model: cand.model, keyIndex: r.keyIndex };
+          break;
+        } catch (e) {
+          lastError = e;
+          if (e.status !== 429 && e.status !== 503 && e.status !== 500) throw e;
+          // otherwise fall through to the next model
+        }
+      }
+      if (!result) {
+        if (lastError) throw lastError;
+        return res.status(500).json({ error: "لم تُضبط أي مفاتيح في Render" });
+      }
+      return res.json({ text: result.text, provider: result.provider, model: result.model, keyIndex: result.keyIndex, uid });
+    }
     if (GEMINI_MODELS[model]) {
       if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
       result = await tryKeys(GEMINI_KEYS, (k) => callGemini(k, GEMINI_MODELS[model], messages));

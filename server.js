@@ -63,6 +63,9 @@ async function callGemini(key, model, messages) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
+    // A hanging model must never block the chain: 20s, then the next
+    // key / model is tried. Fast and strong means fast first.
+    signal: AbortSignal.timeout(20000),
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
       contents,
@@ -92,6 +95,7 @@ async function callGrok(key, model, messages) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${key}`,
     },
+    signal: AbortSignal.timeout(20000),
     body: JSON.stringify({
       model,
       messages: [{ role: "system", content: DEVELOPER_SYSTEM_PROMPT }, ...chat],
@@ -109,15 +113,18 @@ async function callGrok(key, model, messages) {
 }
 
 async function tryKeys(keys, fn) {
+  // Try at most 3 keys per model: if 3 fail, the model is unusable right
+  // now and waiting on all 8 would only make the reply slower.
+  const attemptKeys = keys.slice(0, 3);
   let lastError = null;
-  for (let i = 0; i < keys.length; i++) {
+  for (let i = 0; i < attemptKeys.length; i++) {
     try {
-      return { text: await fn(keys[i]), keyIndex: i };
+      return { text: await fn(attemptKeys[i]), keyIndex: i };
     } catch (e) {
       lastError = e;
-      // Rotate to the next key on key/quota/server problems. A 400/404
-      // means the request or model itself is wrong, so retrying more keys
-      // with the same request cannot help — stop here.
+      // A timeout (AbortError, no status) is retryable: try the next key.
+      // A 400/404 means the request or model itself is wrong, so retrying
+      // more keys with the same request cannot help — stop here.
       if (e.status === 400 || e.status === 404) throw e;
     }
   }
@@ -152,10 +159,12 @@ app.post("/api/chat", async (req, res) => {
     // the same request (and the user's memory, sent by the client), so
     // they understand the person together instead of in isolation.
     const AUTO_ORDER = [
+      // Fast first, reasoning last: grok-4.7 always reasons and can take
+      // minutes, so it is only the last resort, never the first try.
       { model: "gemini-3.8-flash", provider: "gemini" },
       { model: "gemini-3.5-flash-lite", provider: "gemini" },
-      { model: "grok-4.7", provider: "grok" },
       { model: "grok-4.3", provider: "grok" },
+      { model: "grok-4.7", provider: "grok" },
     ];
     if (model === "auto" || !model) {
       let lastError = null;

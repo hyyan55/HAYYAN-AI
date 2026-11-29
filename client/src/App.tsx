@@ -156,11 +156,34 @@ export default function App() {
       ];
       // No model choice in the UI: the server picks automatically and
       // falls through to the next model when one fails or is exhausted.
-      const res = await fetch(`${API_URL}/api/chat`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ model: "auto", messages: payloadMessages }),
-      });
+      // Retry once on a pure network failure (e.g. the server restarting
+      // for a deploy): the request never reached the server, so retrying
+      // is safe. Overall wait is capped at 90s with a clear message.
+      let res;
+      let lastFetchError = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 90000);
+          try {
+            res = await fetch(`${API_URL}/api/chat`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+              body: JSON.stringify({ model: "auto", messages: payloadMessages }),
+              signal: controller.signal,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+          lastFetchError = null;
+          break;
+        } catch (e: any) {
+          lastFetchError = e;
+          if (e.name === "AbortError") throw new Error("تأخر الرد أكثر من المتوقع، حاول مرة أخرى");
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+      if (!res) throw lastFetchError || new Error("تعذّر الوصول للخادم");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
       const reply: Msg = { role: "assistant", parts: [{ text: data.text }], text: data.text };

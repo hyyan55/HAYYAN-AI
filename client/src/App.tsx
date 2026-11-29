@@ -680,7 +680,10 @@ export default function App() {
       <header className="header">
         <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
         <strong className="brand">HAYYAN AI</strong>
-        <span className="user-chip">{user.displayName || "مستخدم"}</span>
+        <button className="header-new" onClick={newChat} aria-label="دردشة جديدة">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          دردشة جديدة
+        </button>
       </header>
 
       {drawer && <div className="backdrop" onClick={() => setDrawer(false)} />}

@@ -252,6 +252,12 @@ input, textarea, select { font-family: inherit; }
 .drawer-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drawer-item-actions { display: flex; gap: 2px; flex: none; }
 .drawer-item-actions button { background: transparent; border: 0; color: #9db1d4; font-size: 14px; padding: 4px; }
+/* Chat-list action icons: real SVG icons (pencil / trash) instead of
+   raw characters, so they look clean and professional on every phone. */
+.drawer-action-btn { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; }
+.drawer-action-btn svg { display: block; }
+.drawer-action-btn:hover { background: rgba(255, 255, 255, 0.08); color: #ffffff; }
+.drawer-action-btn.danger:hover { background: rgba(248, 113, 113, 0.14); color: #f87171; }
 .drawer-link {
   display: block;
   width: 100%;

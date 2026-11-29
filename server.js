@@ -44,6 +44,12 @@ const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
 // Groq keys live under the name GROK_API_KEY_* in Render (see header);
 // GROQ_API_KEY_* is also read if ever set.
 const GROQ_KEYS = [...new Set([...keysFromEnv("GROK_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
+// Cloudflare Workers AI — free daily quota (10,000 neurons/day, no card
+// needed; requests fail instead of charging when the quota is used).
+// FLUX.2 [klein] 4B unifies generation + editing in one model. Set both
+// in Render; when absent the provider is skipped silently.
+const CF_ACCOUNT_ID = process.env.CLOUDFLARE_ACCOUNT_ID || "";
+const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
 
 // Verify the Firebase ID token the client sends (same rule for every
 // endpoint): when Firebase is configured, a missing token is a 401 and
@@ -700,18 +706,17 @@ function looksLikeText(s) {
 // "you used up your allowance" — waiting does not fix it; only linking
 // billing to the Google Cloud project does (~$0.034 per 1K image,
 // $5 minimum prepay). The error message below says exactly that.
-// FREE FALLBACK (added 2026-11-29 ~16:35 CAT, verified live with a real
-// Arabic prompt): when the whole Gemini chain fails AND there is no
-// attached image, generateImage falls through to Pollinations.ai
-// (Flux, image.pollinations.ai/prompt/...) — no key, no signup, no
-// billing, ~7s for 1024px. Arabic prompts are translated to English
-// first (translateToEnglish, gemini-3.5-flash-lite, best-effort, 10s)
-// because image models understand English far better. Anonymous
-// Pollinations images carry a small pollinations.ai watermark
-// (nologo needs a free account token — a POLLINATIONS_TOKEN can be
-// added later); image EDITING (attached image) cannot use it — it
-// needs a public image URL, so edits stay on Gemini and keep the
-// honest billing error until billing is enabled.
+// FREE FALLBACKS (verified live): the chain is Gemini (Nano Banana,
+// best quality + editing, needs billing) → Cloudflare Workers AI
+// (FLUX.2 [klein] 4B, free daily quota, generation + editing, no
+// watermark) → Pollinations.ai (Flux, text-to-image only, no key, small
+// watermark). Arabic prompts are translated to English first for the
+// free providers (translateToEnglish, gemini-3.5-flash-lite, best-effort,
+// 10s) because image models understand English far better. Anonymous
+// Pollinations images carry a small pollinations.ai watermark (nologo
+// needs a free account token — a POLLINATIONS_TOKEN can be added later);
+// image EDITING (attached image) cannot use Pollinations — it needs a
+// public image URL, so edits run on Gemini, then Cloudflare.
 const IMAGE_MODELS = ["gemini-nano-banana-2.1", "gemini-3.1-flash-lite-image", "gemini-3.1-flash-image", "gemini-2.5-flash-image"];
 
 async function callGeminiImage(key, model, prompt, imagePart) {
@@ -751,6 +756,57 @@ async function callGeminiImage(key, model, prompt, imagePart) {
   return { image: `data:${img.inlineData.mimeType || "image/png"};base64,${img.inlineData.data}`, text };
 }
 
+// Cloudflare Workers AI — FLUX.2 [klein] 4B (generation + editing).
+// REST input is multipart/form-data: `prompt` (+ `input_image_0` file
+// part for edits — the field name matters: a wrong name silently falls
+// back to text-to-image). Response JSON: { result: { image: "<base64>" } }.
+// Quota exhaustion on the free plan fails the request (never charges) —
+// flagged so the caller can say "quota used up today" instead of the
+// billing message.
+async function callCloudflare(prompt, imagePart) {
+  if (!CF_ACCOUNT_ID || !CF_API_TOKEN) {
+    const e = new Error("Cloudflare not configured");
+    e.skip = true;
+    throw e;
+  }
+  const en = await translateToEnglish(prompt);
+  const form = new FormData();
+  form.append("prompt", en);
+  form.append("width", "1024");
+  form.append("height", "1024");
+  form.append("seed", String(Math.floor(Math.random() * 1e9)));
+  if (imagePart?.data) {
+    const buf = Buffer.from(imagePart.data, "base64");
+    form.append("input_image_0", new Blob([buf], { type: imagePart.mimeType || "image/jpeg" }), "input.jpg");
+  }
+  const res = await fetch(
+    `https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/ai/run/@cf/black-forest-labs/flux-2-klein-4b`,
+    { method: "POST", headers: { Authorization: `Bearer ${CF_API_TOKEN}` }, body: form, signal: AbortSignal.timeout(60000) },
+  );
+  const type = res.headers.get("content-type") || "";
+  if (!res.ok) {
+    const body = await res.text().catch(() => "");
+    const err = new Error(`Cloudflare image ${res.status}`);
+    err.status = res.status;
+    err.detail = body.slice(0, 500);
+    if (res.status === 429 || /neuron/i.test(body)) err.cloudflareQuota = true;
+    throw err;
+  }
+  if (type.startsWith("image/")) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length < 1024) throw new Error("Cloudflare image too small");
+    return { image: `data:${type.split(";")[0]};base64,${buf.toString("base64")}`, text: "" };
+  }
+  const data = await res.json().catch(() => ({}));
+  const b64 = data?.result?.image || data?.image || "";
+  if (!b64) {
+    const err = new Error("Cloudflare returned no image");
+    err.detail = JSON.stringify(data).slice(0, 300);
+    throw err;
+  }
+  return { image: `data:image/jpeg;base64,${b64}`, text: "" };
+}
+
 async function generateImage(prompt, imagePart) {
   let lastError = null;
   for (const model of IMAGE_MODELS) {
@@ -764,6 +820,19 @@ async function generateImage(prompt, imagePart) {
       // in the list is still worth trying before giving up.
       lastError = e;
       console.error("image attempt", model, e.status || "", e.message, e.detail || "");
+    }
+  }
+  // Free provider #1: Cloudflare Workers AI (FLUX.2 klein) — generation
+  // AND editing, no watermark, ~100 images/day free. Skipped silently
+  // when its Render env vars are absent.
+  try {
+    const c = await callCloudflare(prompt, imagePart);
+    console.log("image generated by cloudflare-flux2");
+    return { ...c, model: "cloudflare-flux2" };
+  } catch (e) {
+    if (!e.skip) {
+      console.error("image attempt cloudflare-flux2", e.status || "", e.message, e.detail || "");
+      lastError = e;
     }
   }
   // Free fallback for text-to-image only: Pollinations (Flux) needs no
@@ -1005,6 +1074,7 @@ app.post("/api/image", async (req, res) => {
     // per-minute burst (quotaId contains PerMinute) is worth a retry.
     let msg = "تعذّر إنشاء الصورة، حاول مرة أخرى";
     if (e.pollinations) msg = "تعذّر إنشاء الصورة الآن من الخدمة المجانية، حاول مرة أخرى";
+    else if (e.cloudflareQuota) msg = "انتهت حصة الصور المجانية اليوم من Cloudflare (حوالي 100 صورة)، وتتجدد غداً — جرّب غداً، أو فعّل فوترة Gemini لتوليد بلا حدود";
     else if (e.status === 429) {
       const d = (e.detail || "").toLowerCase();
       msg = d.includes("perminute")

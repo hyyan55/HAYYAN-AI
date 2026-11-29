@@ -63,9 +63,9 @@ async function callGemini(key, model, messages) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    // A hanging model must never block the chain: 20s, then the next
+    // A hanging model must never block the chain: 30s, then the next
     // key / model is tried. Fast and strong means fast first.
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
       contents,
@@ -95,7 +95,7 @@ async function callGrok(key, model, messages) {
       "Content-Type": "application/json",
       Authorization: `Bearer ${key}`,
     },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       model,
       messages: [{ role: "system", content: DEVELOPER_SYSTEM_PROMPT }, ...chat],
@@ -131,13 +131,14 @@ async function tryKeys(keys, fn) {
   throw lastError || new Error("No API keys configured");
 }
 
-// Fast first, reasoning last: grok-4.7 always reasons and can take
-// minutes, so it is only the last resort, never the first try.
+// Fast first, reasoning last. Grok is OUT of the chain since 2026-11-29
+// 13:02 CAT: xAI rejects the configured keys with 400 "Incorrect API
+// key provided". Re-add grok-4.3 / grok-4.7 only after the keys are
+// corrected in the Render dashboard (console.x.ai, key starts with
+// "xai-"). Until then the app runs on Gemini only.
 const AUTO_ORDER = [
   { model: "gemini-3.8-flash", provider: "gemini" },
   { model: "gemini-3.5-flash-lite", provider: "gemini" },
-  { model: "grok-4.3", provider: "grok" },
-  { model: "grok-4.7", provider: "grok" },
 ];
 
 // Parse a provider SSE response into JSON objects, one per "data:" event.
@@ -166,23 +167,40 @@ async function* sseObjects(res) {
   }
 }
 
+// Combine several abort signals into one (Node 18-safe replacement
+// for AbortSignal.any): the fetch dies when ANY of them fires.
+function combineSignals(signals) {
+  const controller = new AbortController();
+  for (const s of signals) {
+    if (!s) continue;
+    if (s.aborted) {
+      controller.abort();
+      break;
+    }
+    s.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  return controller.signal;
+}
+
 // Stream from Gemini: calls onToken for every text chunk. Throws before
 // the first token if the model/key fails, so the caller can fall through
-// to the next model. A model that sends nothing in 15s is abandoned.
-async function streamGemini(key, model, messages, onToken) {
+// to the next model. A model that sends nothing in 30s is abandoned —
+// 15s proved too short: Gemini's first token from Render can take
+// longer, and aborting it made the whole chain fail.
+async function streamGemini(key, model, messages, onToken, extraSignal) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
   const contents = messages.map((m) => ({
     role: m.role === "assistant" ? "model" : "user",
     parts: m.parts,
   }));
   const controller = new AbortController();
-  const firstTokenTimer = setTimeout(() => controller.abort(), 15000);
+  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
   let gotToken = false;
   try {
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
+      signal: combineSignals([controller.signal, extraSignal]),
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
         contents,
@@ -218,7 +236,7 @@ async function streamGrok(key, model, messages, onToken) {
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
   }));
   const controller = new AbortController();
-  const firstTokenTimer = setTimeout(() => controller.abort(), 15000);
+  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
   let gotToken = false;
   try {
     const res = await fetch("https://api.x.ai/v1/chat/completions", {
@@ -257,33 +275,73 @@ async function streamGrok(key, model, messages, onToken) {
   if (!gotToken) throw new Error("Grok sent no tokens");
 }
 
+// Race the two fast Gemini models in parallel: the first token wins
+// and the loser is aborted immediately. Latency becomes the FASTER of
+// the two models instead of one timeout burned before trying the next.
+// Every attempt failure is logged with its duration, so the next
+// diagnosis needs one log read instead of guessing.
+async function streamGeminiRace(messages, onToken) {
+  const keys = GEMINI_KEYS.slice(0, 2);
+  if (!keys.length) throw new Error("No Gemini keys configured");
+  const attempts = [
+    { model: "gemini-3.8-flash", key: keys[0] },
+    { model: "gemini-3.5-flash-lite", key: keys[1] || keys[0] },
+  ];
+  const controllers = attempts.map(() => new AbortController());
+  const start = Date.now();
+  let winner = -1;
+  let lastError = null;
+  const runs = attempts.map((att, i) =>
+    streamGemini(
+      att.key,
+      att.model,
+      messages,
+      (t) => {
+        if (winner === -1) {
+          winner = i;
+          // Abort the loser the moment the winner's first token arrives.
+          controllers.forEach((c, j) => {
+            if (j !== i) c.abort();
+          });
+        }
+        if (winner === i) onToken(t);
+      },
+      controllers[i].signal,
+    ).then(
+      () => ({ ok: true, model: att.model }),
+      (e) => {
+        lastError = e;
+        console.error("stream attempt", att.model, `${Date.now() - start}ms`, e.status || "", e.message, e.detail || "");
+        return { ok: false, model: att.model };
+      },
+    ),
+  );
+  // Return as soon as the WINNER's stream ends — never wait for a loser
+  // that ignores its abort, or the client would never see "done" even
+  // though the full reply already arrived.
+  let resolveWinnerDone;
+  const winnerDone = new Promise((r) => {
+    resolveWinnerDone = r;
+  });
+  runs.forEach((p, i) => p.then(() => {
+    if (i === winner) resolveWinnerDone();
+  }));
+  await Promise.race([winnerDone, Promise.all(runs)]);
+  if (winner !== -1) return { provider: "gemini", model: attempts[winner].model };
+  throw lastError || new Error("No Gemini keys configured");
+}
+
 // Try the auto chain as a stream: the first model/key that produces a
 // token wins, and its tokens are forwarded immediately. If a stream dies
 // after some tokens were already sent, the partial reply is kept.
 async function streamAuto(messages, onToken) {
-  let lastError = null;
-  for (const cand of AUTO_ORDER) {
-    const keys = cand.provider === "gemini" ? GEMINI_KEYS : GROK_KEYS;
-    if (!keys.length) continue;
-    for (const key of keys.slice(0, 3)) {
-      let gotAny = false;
-      const forward = (t) => {
-        gotAny = true;
-        onToken(t);
-      };
-      try {
-        if (cand.provider === "gemini") await streamGemini(key, cand.model, messages, forward);
-        else await streamGrok(key, cand.model, messages, forward);
-        if (gotAny) return { provider: cand.provider, model: cand.model };
-        throw new Error("no tokens");
-      } catch (e) {
-        lastError = e;
-        if (gotAny) return { provider: cand.provider, model: cand.model };
-        if (e.status === 400 || e.status === 404) break;
-      }
-    }
-  }
-  throw lastError || new Error("No API keys configured");
+  // Grok is out of the chain (see AUTO_ORDER): its keys are rejected by
+  // xAI, so the race below is Gemini-only by design.
+  if (!GEMINI_KEYS.length) throw new Error("No Gemini keys configured");
+  const start = Date.now();
+  const info = await streamGeminiRace(messages, onToken);
+  console.log("stream race won by", info.model, `${Date.now() - start}ms`);
+  return info;
 }
 
 app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));

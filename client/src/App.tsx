@@ -386,8 +386,7 @@ export default function App() {
   }
 
   // Stream a text reply for this history and grow it on screen token
-  // by token. Shared by send() and regenerate() so both paths behave
-  // exactly the same way.
+  // by token. Used by send().
   async function streamReply(chat: Chat, history: Msg[]) {
     const token = await getToken();
     // This user's own memory only, sent with every request so the
@@ -520,22 +519,29 @@ export default function App() {
     }
   }
 
-  // Re-run the last turn: drop the last assistant reply and stream a
-  // fresh one for the same user message. Images cannot be regenerated.
-  async function regenerate() {
+  // Re-generate an image message: drop that image and generate a fresh
+  // one from the same user prompt (the nearest user message before it).
+  // Text replies have no regenerate button — it appears on images only.
+  async function regenerateImage(idx: number) {
     if (!active || sending) return;
     const msgs = active.messages;
-    const last = msgs[msgs.length - 1];
-    if (!last || last.role !== "assistant" || last.image) return;
-    if (!msgs.some((m) => m.role === "user")) return;
-    const history = msgs.slice(0, -1);
-    setChats((p) => p.map((c) => (c.id === active.id ? { ...c, messages: history } : c)));
+    const imgMsg = msgs[idx];
+    if (!imgMsg || imgMsg.role !== "assistant" || !imgMsg.image) return;
+    let prompt = "";
+    for (let i = idx - 1; i >= 0; i--) {
+      if (msgs[i].role === "user") {
+        prompt = msgs[i].text || "";
+        break;
+      }
+    }
+    if (!prompt) return;
+    const history = msgs.slice(0, idx);
     setSending(true);
     setError("");
     try {
-      await streamReply(active, history);
+      await sendImage(active, history, prompt, null);
     } catch (e: any) {
-      setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
+      setError(e.message || "تعذّر إنشاء الصورة");
     } finally {
       setSending(false);
     }
@@ -771,14 +777,14 @@ export default function App() {
                           <button className="action-btn" onClick={() => downloadImage(m.image!, "hayyan-ai.png")}>تحميل</button>
                           <button className="action-btn" onClick={() => shareImage(m.image!)}>مشاركة</button>
                           <button className="action-btn" onClick={() => copyImage(m.image!)}>نسخ الصورة</button>
+                          {i === active.messages.length - 1 && (
+                            <button className="action-btn" onClick={() => regenerateImage(i)} disabled={sending}>إعادة توليد</button>
+                          )}
                         </>
                       ) : (
                         <>
                           <button className="action-btn" onClick={() => copyText(m.text)}>نسخ</button>
                           <button className="action-btn" onClick={() => shareText(m.text)}>مشاركة</button>
-                          {i === active.messages.length - 1 && (
-                            <button className="action-btn" onClick={regenerate} disabled={sending}>إعادة توليد</button>
-                          )}
                         </>
                       )}
                     </div>
@@ -791,9 +797,6 @@ export default function App() {
                       <img key={j} className="msg-img" src={`data:${p.inlineData!.mimeType};base64,${p.inlineData!.data}`} alt="صورة مرفقة" />
                     ))}
                     {m.text && <div className="msg user">{m.text}</div>}
-                    <div className="msg-actions user-actions">
-                      <button className="action-btn" onClick={() => copyText(m.text)}>نسخ</button>
-                    </div>
                   </div>
                 </div>
               ),
@@ -939,8 +942,8 @@ export default function App() {
                 <li><b>خصوصية كاملة</b> — كل شخص له دردشاته وذاكرته الخاصة، ولا يرى أحد بيانات غيره.</li>
                 <li><b>صور وملفات</b> — أرسل صورة أو ملفاً وناقشه معه.</li>
                 <li><b>فهم المستندات</b> — أرفق PDF أو PowerPoint فيشرحه لك ويلخّصه ويجيب عن أسئلتك عنه.</li>
-                <li><b>توليد الصور</b> — اطلب صورة بوصفك وينشئها لك (نانو بنانا).</li>
-                <li><b>أدوات الرسائل</b> — انسخ أي رد أو شاركه أو أعد توليده بضغطة واحدة.</li>
+                <li><b>توليد الصور</b> — اطلب صورة بوصفك وينشئها لك مجاناً.</li>
+                <li><b>أدوات الرسائل</b> — انسخ أي رد أو شاركه، وأعد توليد الصور بضغطة واحدة.</li>
                 <li><b>سجل دردشات</b> — محادثاتك محفوظة، تبحث فيها وترجع إليها متى شئت.</li>
               </ul>
             </div>

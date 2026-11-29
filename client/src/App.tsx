@@ -194,7 +194,10 @@ export default function App() {
   const [attach, setAttach] = useState<Part | null>(null);
   const [attachName, setAttachName] = useState("");
   const [pendingDoc, setPendingDoc] = useState<Doc | null>(null);
-  const [extracting, setExtracting] = useState(false);
+  const [attachLoading, setAttachLoading] = useState(false);
+  // Bumps on every new pick / removal so a late async read from an
+  // abandoned file can never re-add an attachment the user removed.
+  const attachSeq = useRef(0);
   const [toast, setToast] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -267,60 +270,78 @@ export default function App() {
   }
 
   async function handleFile(file: File) {
+    const seq = ++attachSeq.current;
     setAttachName(file.name);
+    setAttachLoading(true);
     setError("");
-    if (file.type.startsWith("image/")) {
-      const b64 = arrayBufferToBase64(await file.arrayBuffer());
-      setAttach({ inlineData: { mimeType: file.type, data: b64 } });
-      setPendingDoc(null);
-      return;
-    }
-    const lower = file.name.toLowerCase();
-    if (lower.endsWith(".pdf") || lower.endsWith(".pptx") || lower.endsWith(".ppt")) {
-      // Documents are read on the server (/api/extract) — the client
-      // never parses binary files itself, so a PDF/PPTX can never
-      // arrive as garbage text.
-      if (file.size > 10 * 1024 * 1024) {
-        setError("الملف كبير جداً — الحد 10 ميغابايت");
-        setAttachName("");
+    try {
+      if (file.type.startsWith("image/")) {
+        const b64 = arrayBufferToBase64(await file.arrayBuffer());
+        if (seq !== attachSeq.current) return;
+        setAttach({ inlineData: { mimeType: file.type, data: b64 } });
+        setPendingDoc(null);
         return;
       }
-      setExtracting(true);
-      try {
-        const token = await getToken();
-        const b64 = arrayBufferToBase64(await file.arrayBuffer());
-        const res = await fetch(`${API_URL}/api/extract`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ name: file.name, mimeType: file.type, data: b64 }),
-        });
-        const data = await res.json().catch(() => ({} as any));
-        if (!res.ok) throw new Error(data.error || "تعذّر قراءة الملف");
-        if (data.empty) {
-          setError("الملف ما فيه نص قابل للقراءة — ممكن يكون صور مسحوبة (سكانر).");
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".pdf") || lower.endsWith(".pptx") || lower.endsWith(".ppt")) {
+        // Documents are read on the server (/api/extract) — the client
+        // never parses binary files itself, so a PDF/PPTX can never
+        // arrive as garbage text.
+        if (file.size > 10 * 1024 * 1024) {
+          setError("الملف كبير جداً — الحد 10 ميغابايت");
           setAttachName("");
           return;
         }
-        setPendingDoc({ name: file.name, text: data.text });
-        setAttach(null);
-        showToast(data.truncated ? "قرأت الملف — أخذت أول 15 ألف حرف منه" : "تمت قراءة الملف");
-      } catch (e: any) {
-        setError(e.message || "تعذّر قراءة الملف");
-        setAttachName("");
-      } finally {
-        setExtracting(false);
+        try {
+          const token = await getToken();
+          if (seq !== attachSeq.current) return;
+          const b64 = arrayBufferToBase64(await file.arrayBuffer());
+          const res = await fetch(`${API_URL}/api/extract`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+            body: JSON.stringify({ name: file.name, mimeType: file.type, data: b64 }),
+          });
+          const data = await res.json().catch(() => ({} as any));
+          if (seq !== attachSeq.current) return;
+          if (!res.ok) throw new Error(data.error || "تعذّر قراءة الملف");
+          if (data.empty) {
+            setError("الملف ما فيه نص قابل للقراءة — ممكن يكون صور مسحوبة (سكانر).");
+            setAttachName("");
+            return;
+          }
+          setPendingDoc({ name: file.name, text: data.text });
+          setAttach(null);
+          showToast(data.truncated ? "قرأت الملف — أخذت أول 15 ألف حرف منه" : "تمت قراءة الملف");
+        } catch (e: any) {
+          if (seq !== attachSeq.current) return;
+          setError(e.message || "تعذّر قراءة الملف");
+          setAttachName("");
+        }
+        return;
       }
-      return;
+      try {
+        const text = await file.text();
+        if (seq !== attachSeq.current) return;
+        if (!text.trim()) throw new Error("empty");
+        setAttach({ text: `[ملف: ${file.name}]\n${text.slice(0, 20000)}` });
+        setPendingDoc(null);
+      } catch {
+        if (seq !== attachSeq.current) return;
+        setError("نوع الملف غير مدعوم — أرفق صورة أو PDF أو PowerPoint");
+        setAttachName("");
+      }
+    } finally {
+      if (seq === attachSeq.current) setAttachLoading(false);
     }
-    try {
-      const text = await file.text();
-      if (!text.trim()) throw new Error("empty");
-      setAttach({ text: `[ملف: ${file.name}]\n${text.slice(0, 20000)}` });
-      setPendingDoc(null);
-    } catch {
-      setError("نوع الملف غير مدعوم — أرفق صورة أو PDF أو PowerPoint");
-      setAttachName("");
-    }
+  }
+
+  // Remove the pending attachment (also invalidates an in-flight read).
+  function clearAttach() {
+    attachSeq.current++;
+    setAttach(null);
+    setAttachName("");
+    setPendingDoc(null);
+    setAttachLoading(false);
   }
 
   // ---------- Message tools: copy / share / download ----------
@@ -548,6 +569,7 @@ export default function App() {
   }
 
   async function send(preset?: string) {
+    if (attachLoading) return;
     const rawText = (preset ?? input).trim();
     if (!rawText && !attach && !pendingDoc) return;
     if (!API_URL) {
@@ -810,6 +832,26 @@ export default function App() {
             {error && <p className="error">{error}</p>}
           </div>
           <div className="composer-wrap">
+            {(attachName || attachLoading) && (
+              <div className="attach-preview">
+                {attach?.inlineData ? (
+                  <img className="attach-thumb" src={`data:${attach.inlineData.mimeType};base64,${attach.inlineData.data}`} alt="" />
+                ) : (
+                  <span className="attach-file-icon" aria-hidden="true">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
+                  </span>
+                )}
+                <div className="attach-meta">
+                  <span className="attach-name">{attachName || "ملف…"}</span>
+                  <span className="attach-status">{attachLoading ? "جارٍ التحميل…" : pendingDoc ? "جاهز — سيشرحه لك عند الإرسال" : "جاهز للإرسال — اكتب معه أو أرسله"}</span>
+                </div>
+                {attachLoading ? (
+                  <span className="attach-spinner" aria-label="جارٍ التحميل" />
+                ) : (
+                  <button className="attach-remove" onClick={clearAttach} aria-label="إزالة المرفق">×</button>
+                )}
+              </div>
+            )}
             <div className="composer">
               <input ref={fileRef} type="file" hidden accept=".pdf,.pptx,.ppt,image/*" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleFile(f); }} />
               <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">
@@ -817,14 +859,10 @@ export default function App() {
               </button>
               <textarea value={input} onChange={(e) => { setInput(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px"; }} placeholder="اكتب رسالتك…" rows={1}
                 onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
-              <button className={`send-btn ${input.trim() || attach ? "ready" : "idle"}`} onClick={() => send()} disabled={sending} aria-label="إرسال">
+              <button className={`send-btn ${(input.trim() || attach || pendingDoc) && !attachLoading ? "ready" : "idle"}`} onClick={() => send()} disabled={sending || attachLoading} aria-label="إرسال">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
               </button>
             </div>
-            {extracting && <p className="attach-note">جارٍ قراءة الملف…</p>}
-            {attachName && !extracting && (
-              <p className="attach-note">مرفق: {attachName}{pendingDoc ? " — سيشرحه لك عند الإرسال" : ""}</p>
-            )}
           </div>
         </main>
       )}

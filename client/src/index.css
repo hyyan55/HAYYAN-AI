@@ -164,7 +164,8 @@ input, textarea, select { font-family: inherit; }
 .header {
   flex: none;
   height: 56px;
-  display: flex;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: 10px;
   padding: 0 12px;
@@ -182,25 +183,30 @@ input, textarea, select { font-family: inherit; }
   line-height: 1;
   padding: 8px 11px;
   flex: none;
+  justify-self: start;
 }
 .hamburger:hover { background: #f1f4f9; }
-.brand { flex: 1; text-align: center; }
+/* Brand sits in the middle grid column, so it stays exactly centered
+   no matter how wide the button on the other side is. */
+.brand { text-align: center; }
 /* Header new-chat button: replaces the user-name chip that used to
-   sit here. Same action as the drawer's "محادثة جديدة". */
+   sit here. Same action as the drawer's "محادثة جديدة". Kept compact
+   on purpose (2026-11-29: Hayyan asked for it a bit smaller). */
 .header-new {
   flex: none;
+  justify-self: end;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   background: #2878e8;
   color: #ffffff;
   border: 0;
   border-radius: 999px;
   font-family: "Cairo", sans-serif;
-  font-size: 13.5px;
+  font-size: 12.5px;
   font-weight: 700;
   line-height: 1;
-  padding: 9px 13px;
+  padding: 7px 11px;
   cursor: pointer;
   box-shadow: 0 2px 8px rgba(40, 120, 232, 0.35);
   white-space: nowrap;

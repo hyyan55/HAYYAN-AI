@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createUserWithEmailAndPassword,
+  getRedirectResult,
   onAuthStateChanged,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
   signOut,
   updateProfile,
   type User,
@@ -208,6 +210,10 @@ export default function App() {
       setAuthLoading(false);
       return;
     }
+    // Complete a Google redirect sign-in (used by the Android app, where
+    // popups do not work inside the native WebView). On the web this
+    // returns null and changes nothing.
+    getRedirectResult(auth).catch(() => {});
     return onAuthStateChanged(auth, (u) => {
       setUser(u);
       setAuthLoading(false);
@@ -666,7 +672,11 @@ export default function App() {
     setAuthError("");
     try {
       if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
-      await signInWithPopup(auth, googleProvider);
+      // Inside the Android app (Capacitor WebView) popups do not work,
+      // so sign in with a full-page redirect instead. On the web the
+      // popup is kept as-is.
+      if ((window as any).Capacitor) await signInWithRedirect(auth, googleProvider);
+      else await signInWithPopup(auth, googleProvider);
     } catch (e: any) {
       setAuthError(e.message || "تعذّر تسجيل الدخول بـ Google");
     }
@@ -756,7 +766,7 @@ export default function App() {
         <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
         <strong className="brand">HAYYAN AI</strong>
         <button className="header-new" onClick={newChat} aria-label="دردشة جديدة">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           دردشة جديدة
         </button>
       </header>

@@ -263,7 +263,10 @@ input, textarea, select { font-family: inherit; }
 .name-prompt input { flex: 1; min-width: 150px; padding: 9px 12px; border-radius: 14px; border: 1px solid #2c4a7d; background: #0a1128; color: #ffffff; }
 /* ---------- Chat ---------- */
 .chat-main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.messages { flex: 1; overflow-y: auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 26px; max-width: 760px; width: 100%; margin: 0 auto; }
+.messages { flex: 1; overflow-y: auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 26px; max-width: 760px; width: 100%; margin: 0 auto; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, 0.16) transparent; }
+.messages::-webkit-scrollbar { width: 4px; }
+.messages::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.16); border-radius: 4px; }
+.messages::-webkit-scrollbar-track { background: transparent; }
 .msg-row { display: flex; gap: 10px; align-items: flex-start; animation: msg-in 0.25s ease; }
 @keyframes msg-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
 .msg-row.user { justify-content: flex-end; }
@@ -340,7 +343,7 @@ input, textarea, select { font-family: inherit; }
 .composer:focus-within { border-color: #2878e8; box-shadow: 0 0 0 3px rgba(40, 120, 232, 0.22), 0 10px 32px rgba(0, 0, 0, 0.35); }
 .composer textarea { flex: 1; padding: 10px 4px; border: 0; background: transparent; color: #ffffff; resize: none; font-size: 15px; font-weight: 500; line-height: 1.6; max-height: 140px; }
 .composer textarea:focus { outline: none; }
-.composer textarea::placeholder { color: #7e93b8; }
+.composer textarea::placeholder { color: #8ca3c7; }
 .icon-btn {
   flex: none;
   width: 40px;
@@ -366,9 +369,14 @@ input, textarea, select { font-family: inherit; }
   display: flex;
   align-items: center;
   justify-content: center;
+  transition: background 0.2s ease, transform 0.15s ease;
 }
 .send-btn:hover { background: #3a86ef; }
-.send-btn:disabled { opacity: 0.5; }
+.send-btn:active { transform: scale(0.94); }
+/* The send button never looks dead: empty = deep calm blue, typed =
+   bright blue. A washed-out grey button reads as broken. */
+.send-btn.idle { background: #1e3a5f; }
+.send-btn.ready { background: #2878e8; }
 .attach-note { max-width: 760px; margin: 6px auto 0; padding: 0 8px; font-size: 12px; color: #9db1d4; }
 /* ---------- Panels: settings / about / memory ---------- */
 .panel { flex: 1; overflow-y: auto; padding: 20px 16px; }

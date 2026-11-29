@@ -3,6 +3,8 @@ import {
   createUserWithEmailAndPassword,
   getRedirectResult,
   onAuthStateChanged,
+  sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signInWithRedirect,
@@ -204,6 +206,10 @@ export default function App() {
   const [password, setPassword] = useState("");
   const [personName, setPersonName] = useState("");
   const [authError, setAuthError] = useState("");
+  const [authInfo, setAuthInfo] = useState("");
+  const [verifyMsg, setVerifyMsg] = useState("");
+  const [verifyBusy, setVerifyBusy] = useState(false);
+  const [, setAuthTick] = useState(0);
 
   useEffect(() => {
     if (!auth) {
@@ -668,8 +674,33 @@ export default function App() {
     }
   }
 
+  // Firebase's raw auth errors are English codes ("auth/email-already-in-use")
+  // — translate them into plain Arabic so the user never sees them.
+  function friendlyAuthError(e: any): string {
+    switch (e?.code) {
+      case "auth/email-already-in-use":
+        return "هذا البريد مسجّل من قبل — سجّل دخولك، أو اضغط «نسيت كلمة السر؟» لو نسيتها.";
+      case "auth/invalid-credential":
+      case "auth/wrong-password":
+        return "البريد أو كلمة السر غير صحيحة.";
+      case "auth/user-not-found":
+        return "لا يوجد حساب بهذا البريد — أنشئ حساباً جديداً.";
+      case "auth/invalid-email":
+        return "البريد الإلكتروني غير صحيح.";
+      case "auth/weak-password":
+        return "كلمة السر ضعيفة — استخدم 6 أحرف على الأقل.";
+      case "auth/too-many-requests":
+        return "محاولات كثيرة — انتظر قليلاً ثم حاول مجدداً.";
+      case "auth/network-request-failed":
+        return "مشكلة في الاتصال — تحقق من الإنترنت وحاول مجدداً.";
+      default:
+        return e?.message || "تعذّر تسجيل الدخول";
+    }
+  }
+
   async function googleLogin() {
     setAuthError("");
+    setAuthInfo("");
     try {
       if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
       // Inside the Android app (Capacitor WebView) popups do not work,
@@ -678,21 +709,73 @@ export default function App() {
       if ((window as any).Capacitor) await signInWithRedirect(auth, googleProvider);
       else await signInWithPopup(auth, googleProvider);
     } catch (e: any) {
-      setAuthError(e.message || "تعذّر تسجيل الدخول بـ Google");
+      setAuthError(friendlyAuthError(e));
     }
   }
 
   async function emailLogin(signup: boolean) {
     setAuthError("");
+    setAuthInfo("");
     try {
       if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
       if (signup) {
         const cred = await createUserWithEmailAndPassword(auth, email, password);
         if (personName.trim()) await updateProfile(cred.user, { displayName: personName.trim() });
+        // New accounts get a confirmation link in their inbox (Arabic,
+        // via Firebase — auth.languageCode is set to "ar" in firebase.ts).
+        // The in-chat banner below reminds unverified users until they
+        // open the link.
+        try {
+          await sendEmailVerification(cred.user);
+          setAuthInfo("أرسلنا رابط تأكيد إلى بريدك — افتح الرابط لتفعيل حسابك.");
+        } catch {
+          setAuthInfo("تم إنشاء حسابك — تعذّر إرسال رابط التأكيد الآن، يمكنك إعادة إرساله من داخل التطبيق.");
+        }
       } else await signInWithEmailAndPassword(auth, email, password);
     } catch (e: any) {
-      setAuthError(e.message || "تعذّر تسجيل الدخول");
+      setAuthError(friendlyAuthError(e));
     }
+  }
+
+  // "Forgot password" — sends a reset link to the email in the field.
+  async function resetPassword() {
+    setAuthError("");
+    setAuthInfo("");
+    try {
+      if (!auth) throw new Error("أكمل إعدادات Firebase أولاً");
+      if (!email.trim()) {
+        setAuthError("اكتب بريدك الإلكتروني أولاً في الحقل أعلاه، ثم اضغط «نسيت كلمة السر؟».");
+        return;
+      }
+      await sendPasswordResetEmail(auth, email.trim());
+      setAuthInfo("أرسلنا رابط إعادة تعيين كلمة السر إلى بريدك — افتح الرابط واختر كلمة سر جديدة.");
+    } catch (e: any) {
+      setAuthError(friendlyAuthError(e));
+    }
+  }
+
+  // In-chat verification banner (password accounts only — Google users
+  // are verified by definition, so emailVerified is already true).
+  async function resendVerification() {
+    if (!auth || !user || verifyBusy) return;
+    setVerifyBusy(true);
+    setVerifyMsg("");
+    try {
+      await sendEmailVerification(user);
+      setVerifyMsg("أرسلنا رابط التأكيد مجدداً — افتحه من بريدك.");
+    } catch (e: any) {
+      setVerifyMsg(friendlyAuthError(e));
+    } finally {
+      setVerifyBusy(false);
+    }
+  }
+
+  async function checkVerified() {
+    if (!user) return;
+    await user.reload();
+    // user.reload() mutates the User object in place, so bump a tick to
+    // force a re-render that re-reads user.emailVerified.
+    setAuthTick((t) => t + 1);
   }
 
   async function saveName() {
@@ -750,8 +833,10 @@ export default function App() {
             <input type="email" placeholder="البريد الإلكتروني" value={email} onChange={(e) => setEmail(e.target.value)} />
             <input type="password" placeholder="كلمة المرور" value={password} onChange={(e) => setPassword(e.target.value)} />
             <button className="btn" style={{ width: "100%", marginTop: 4 }} onClick={() => emailLogin(false)}>دخول</button>
+            <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={resetPassword}>نسيت كلمة السر؟</button>
             <button className="btn-ghost" style={{ width: "100%", marginTop: 8 }} onClick={() => emailLogin(true)}>إنشاء حساب جديد</button>
             {authError && <p className="error">{authError}</p>}
+            {authInfo && <p className="info">{authInfo}</p>}
             <p className="developer">المطوّر: حيان محمد — <a href={DEVELOPER.whatsappUrl}>واتساب</a></p>
           </div>
         </div>
@@ -816,6 +901,16 @@ export default function App() {
 
       {view === "chat" && (
         <main className="chat-main">
+          {user && !user.emailVerified && (
+            <div className="verify-banner">
+              <span>بريدك غير مؤكّد — أرسلنا لك رابط تأكيد، افتحه من بريدك لتفعيل حسابك.</span>
+              <span className="verify-actions">
+                <button className="btn-ghost" onClick={resendVerification} disabled={verifyBusy}>إعادة إرسال الرابط</button>
+                <button className="btn-ghost" onClick={checkVerified}>تحقّقت — حدّث</button>
+              </span>
+              {verifyMsg && <span className="verify-msg">{verifyMsg}</span>}
+            </div>
+          )}
           <div className="messages" ref={messagesRef}>
             {!active && (
               <div className="empty-chat">
@@ -840,6 +935,7 @@ export default function App() {
                 <div key={i} className="msg-row assistant">
                   <img src="/hayyan-ai-chat-icon.png" className="avatar avatar-img" alt="HAYYAN AI" />
                   <div className="msg-col">
+                    <div className="assistant-card">
                     {m.image ? (
                       <div className="msg-image-wrap">
                         <img className="msg-img generated" src={m.image} alt="صورة مولّدة" />
@@ -866,6 +962,7 @@ export default function App() {
                           <button className="action-btn" onClick={() => shareText(m.text)}>مشاركة</button>
                         </>
                       )}
+                    </div>
                     </div>
                   </div>
                 </div>

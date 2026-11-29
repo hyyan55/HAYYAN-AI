@@ -20,5 +20,7 @@ export const firebaseConfigured = Boolean(
 
 export const app = firebaseConfigured ? initializeApp(firebaseConfig) : null;
 export const auth = app ? getAuth(app) : null;
+// Verification + password-reset emails from Firebase go out in Arabic.
+if (auth) auth.languageCode = "ar";
 export const db = app ? getFirestore(app) : null;
 export const googleProvider = new GoogleAuthProvider();

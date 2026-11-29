@@ -53,6 +53,14 @@ input, textarea, select { font-family: inherit; }
   font-size: 14px;
 }
 .error { color: #d92d20; font-size: 14px; font-weight: 600; }
+.info { color: #137333; font-size: 14px; font-weight: 600; }
+/* Email-verification reminder shown inside the chat until the user
+   opens the confirmation link. */
+.verify-banner { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; padding: 10px 16px; background: #fff8e6; border-bottom: 1px solid #f0dfae; color: #7a5b12; font-size: 13.5px; font-weight: 600; }
+.verify-actions { display: flex; gap: 6px; }
+.verify-actions .btn-ghost { color: #7a5b12; padding: 4px 8px; }
+.verify-actions .btn-ghost:disabled { opacity: 0.5; }
+.verify-msg { flex-basis: 100%; color: #137333; }
 /* ---------- Login ---------- */
 .login-wrap {
   flex: 1;
@@ -321,7 +329,7 @@ input, textarea, select { font-family: inherit; }
 .name-prompt input { flex: 1; min-width: 150px; padding: 9px 12px; border-radius: 14px; border: 1px solid #dbe2ee; background: #ffffff; color: #101d35; }
 /* ---------- Chat ---------- */
 .chat-main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-.messages { flex: 1; overflow-y: auto; padding: 20px 16px; display: flex; flex-direction: column; gap: 26px; max-width: 760px; width: 100%; margin: 0 auto; scrollbar-width: thin; scrollbar-color: #c9d2e0 transparent; }
+.messages { flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; max-width: 760px; width: 100%; margin: 0 auto; scrollbar-width: thin; scrollbar-color: #c9d2e0 transparent; }
 .messages::-webkit-scrollbar { width: 4px; }
 .messages::-webkit-scrollbar-thumb { background: #c9d2e0; border-radius: 4px; }
 .messages::-webkit-scrollbar-track { background: transparent; }
@@ -410,9 +418,14 @@ input, textarea, select { font-family: inherit; }
 .msg { max-width: 82%; padding: 10px 14px; border-radius: 20px; line-height: 1.85; font-size: 15px; font-weight: 500; }
 .msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; }
 .msg-user-wrap .msg.user { max-width: 100%; }
-/* Assistant replies are bubble-less, like professional AI chats: clean
-   text with the avatar, Markdown rendered, links that really open. */
-.msg.assistant { background: transparent; border: 0; padding: 2px 2px 0; max-width: 100%; font-size: 16px; color: #1a2b4a; }
+/* Assistant replies sit in a soft card with the avatar outside it, so
+   the text and its tools read as one neat block instead of loose text
+   floating on the white background. */
+.assistant-card { background: #f7f8fa; border: 1px solid #e6e9f0; border-radius: 18px; padding: 12px 14px; }
+.assistant-card .msg-actions { border-top: 1px solid #e6e9f0; margin-top: 10px; padding-top: 8px; }
+.assistant-card .action-btn { color: #5b6b8c; }
+.assistant-card .action-btn:hover { color: #101d35; }
+.msg.assistant { background: transparent; border: 0; padding: 0; max-width: 100%; font-size: 16px; color: #1a2b4a; }
 .msg.assistant.thinking { display: flex; gap: 5px; align-items: center; padding-top: 10px; }
 .msg.assistant.thinking .dot { width: 7px; height: 7px; border-radius: 50%; background: #2878e8; animation: think 1.2s ease-in-out infinite; }
 .msg.assistant.thinking .dot:nth-child(2) { animation-delay: 0.15s; }

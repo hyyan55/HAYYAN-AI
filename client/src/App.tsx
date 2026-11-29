@@ -12,7 +12,7 @@ import { auth, firebaseConfigured, googleProvider } from "./firebase";
 import { API_URL, DEVELOPER } from "./config";
 
 type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
-type Msg = { role: "user" | "assistant"; parts: Part[]; text: string; image?: string };
+type Msg = { role: "user" | "assistant"; parts: Part[]; text: string; image?: string; attachment?: { kind: "doc" | "file"; name: string } };
 type Doc = { name: string; text: string };
 type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number; doc?: Doc };
 
@@ -42,10 +42,24 @@ function isImageRequest(text: string) {
 }
 
 // ---------- Safe Markdown rendering for assistant replies ----------
-// Escapes HTML first, then renders bold, links, lists, headings and
-// code — so ** and [text](url) never show raw and links really open.
+// Escapes HTML first, then renders bold, links, lists, headings, code
+// and TABLES — so ** and [text](url) never show raw and links really
+// open. A pipe table without this renders as jumbled lines on a phone,
+// so tables become a real <table> inside a horizontal scroller.
 function escapeHtml(s: string) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+// Split one "| a | b |" row into cells, or null if it is not a row.
+function splitTableRow(line: string): string[] | null {
+  const t = line.trim();
+  if (!t.startsWith("|") || !t.endsWith("|")) return null;
+  const cells = t.slice(1, -1).split("|").map((c) => c.trim());
+  if (cells.length < 2) return null;
+  return cells;
+}
+function isTableSep(line: string): boolean {
+  const cells = splitTableRow(line);
+  return !!cells && cells.every((c) => /^:?-{1,}:?$/.test(c));
 }
 function renderInline(s: string): string {
   let out = escapeHtml(s);
@@ -82,7 +96,8 @@ function renderMarkdown(text: string): string {
       inOl = false;
     }
   };
-  for (const raw of lines) {
+  for (let li = 0; li < lines.length; li++) {
+    const raw = lines[li];
     const line = raw.replace(/\s+$/, "");
     if (line.trim().startsWith("```")) {
       flushPara();
@@ -104,6 +119,26 @@ function renderMarkdown(text: string): string {
     if (!t) {
       flushPara();
       closeLists();
+      continue;
+    }
+    // Markdown table: a | header | row followed by a | --- | separator.
+    const headerCells = splitTableRow(t);
+    if (headerCells && li + 1 < lines.length && isTableSep(lines[li + 1].trim())) {
+      flushPara();
+      closeLists();
+      const seps = splitTableRow(lines[li + 1].trim())!;
+      const aligns = seps.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
+      const alignAttr = (a: string) => (a ? ` style="text-align:${a}"` : "");
+      let tbl = `<div class="md-table-wrap"><table><thead><tr>${headerCells.map((c, j) => `<th${alignAttr(aligns[j] || "")}>${renderInline(c)}</th>`).join("")}</tr></thead><tbody>`;
+      li++; // skip the separator row
+      while (li + 1 < lines.length) {
+        const row = splitTableRow(lines[li + 1].trim());
+        if (!row) break;
+        li++;
+        tbl += `<tr>${row.map((c, j) => `<td${alignAttr(aligns[j] || "")}>${renderInline(c)}</td>`).join("")}</tr>`;
+      }
+      tbl += "</tbody></table></div>";
+      html += tbl;
       continue;
     }
     if (/^---+$/.test(t)) {
@@ -595,7 +630,16 @@ export default function App() {
     const parts: Part[] = [];
     if (attach) parts.push(attach);
     if (text) parts.push({ text });
-    const userMsg: Msg = { role: "user", parts, text: text || attachName };
+    // The attached file stays visible on the sent message (ChatGPT-style):
+    // a document chip, or a plain-file chip. Images already show as a
+    // thumbnail from parts, so they need no chip. A document is only
+    // attached to this message when it is actually consumed (useDoc).
+    const attachment = useDoc
+      ? { kind: "doc" as const, name: pendingDoc!.name }
+      : attach && !attach.inlineData
+        ? { kind: "file" as const, name: attachName }
+        : undefined;
+    const userMsg: Msg = { role: "user", parts, text: text || attachName, ...(attachment ? { attachment } : {}) };
     const history = [...chat.messages, userMsg];
     setChats((p) => p.map((c) => (c.id === chat!.id ? { ...c, messages: history, updatedAt: Date.now() } : c)));
     setInput("");
@@ -818,6 +862,12 @@ export default function App() {
                     {m.parts.filter((p) => p.inlineData).map((p, j) => (
                       <img key={j} className="msg-img" src={`data:${p.inlineData!.mimeType};base64,${p.inlineData!.data}`} alt="صورة مرفقة" />
                     ))}
+                    {m.attachment && (
+                      <div className="msg-file-chip">
+                        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
+                        <span>{m.attachment.name}</span>
+                      </div>
+                    )}
                     {m.text && <div className="msg user">{m.text}</div>}
                   </div>
                 </div>
@@ -832,36 +882,38 @@ export default function App() {
             {error && <p className="error">{error}</p>}
           </div>
           <div className="composer-wrap">
-            {(attachName || attachLoading) && (
-              <div className="attach-preview">
-                {attach?.inlineData ? (
-                  <img className="attach-thumb" src={`data:${attach.inlineData.mimeType};base64,${attach.inlineData.data}`} alt="" />
-                ) : (
-                  <span className="attach-file-icon" aria-hidden="true">
-                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
-                  </span>
-                )}
-                <div className="attach-meta">
-                  <span className="attach-name">{attachName || "ملف…"}</span>
-                  <span className="attach-status">{attachLoading ? "جارٍ التحميل…" : pendingDoc ? "جاهز — سيشرحه لك عند الإرسال" : "جاهز للإرسال — اكتب معه أو أرسله"}</span>
-                </div>
-                {attachLoading ? (
-                  <span className="attach-spinner" aria-label="جارٍ التحميل" />
-                ) : (
-                  <button className="attach-remove" onClick={clearAttach} aria-label="إزالة المرفق">×</button>
-                )}
-              </div>
-            )}
             <div className="composer">
-              <input ref={fileRef} type="file" hidden accept=".pdf,.pptx,.ppt,image/*" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleFile(f); }} />
-              <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
-              </button>
-              <textarea value={input} onChange={(e) => { setInput(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px"; }} placeholder="اكتب رسالتك…" rows={1}
-                onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
-              <button className={`send-btn ${(input.trim() || attach || pendingDoc) && !attachLoading ? "ready" : "idle"}`} onClick={() => send()} disabled={sending || attachLoading} aria-label="إرسال">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
-              </button>
+              {(attachName || attachLoading) && (
+                <div className="attach-preview">
+                  {attach?.inlineData ? (
+                    <img className="attach-thumb" src={`data:${attach.inlineData.mimeType};base64,${attach.inlineData.data}`} alt="" />
+                  ) : (
+                    <span className="attach-file-icon" aria-hidden="true">
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
+                    </span>
+                  )}
+                  <div className="attach-meta">
+                    <span className="attach-name">{attachName || "ملف…"}</span>
+                    <span className="attach-status">{attachLoading ? "جارٍ التحميل…" : pendingDoc ? "جاهز — سيشرحه لك عند الإرسال" : "جاهز للإرسال"}</span>
+                  </div>
+                  {attachLoading ? (
+                    <span className="attach-spinner" aria-label="جارٍ التحميل" />
+                  ) : (
+                    <button className="attach-remove" onClick={clearAttach} aria-label="إزالة المرفق">×</button>
+                  )}
+                </div>
+              )}
+              <div className="composer-row">
+                <input ref={fileRef} type="file" hidden accept=".pdf,.pptx,.ppt,image/*" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) handleFile(f); }} />
+                <button className="icon-btn" onClick={() => fileRef.current?.click()} aria-label="إرفاق ملف">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" /></svg>
+                </button>
+                <textarea value={input} onChange={(e) => { setInput(e.target.value); e.target.style.height = "auto"; e.target.style.height = Math.min(e.target.scrollHeight, 140) + "px"; }} placeholder="اكتب رسالتك…" rows={1}
+                  onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); } }} />
+                <button className={`send-btn ${(input.trim() || attach || pendingDoc) && !attachLoading ? "ready" : "idle"}`} onClick={() => send()} disabled={sending || attachLoading} aria-label="إرسال">
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round"><path d="M12 19V5" /><path d="M5 12l7-7 7 7" /></svg>
+                </button>
+              </div>
             </div>
           </div>
         </main>

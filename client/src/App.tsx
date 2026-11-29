@@ -142,7 +142,11 @@ export default function App() {
     setAttach(null);
     setAttachName("");
     try {
-      const token = await user.getIdToken();
+      // Always use the real Firebase User (its getIdToken method), never
+      // a plain copy of it.
+      const currentUser = typeof user.getIdToken === "function" ? user : auth?.currentUser;
+      if (!currentUser) throw new Error("سجّل الدخول من جديد ثم أعد المحاولة");
+      const token = await currentUser.getIdToken();
       // This user's own memory only, sent with every request so the
       // models understand this person — never another user's memory.
       const memoryText = useMemory && facts.length ? `معلومات عن المستخدم (من الذاكرة):\n${facts.join("\n")}\n` : "";
@@ -198,7 +202,11 @@ export default function App() {
     if (!user || !personName.trim()) return;
     try {
       await updateProfile(user, { displayName: personName.trim() });
-      setUser({ ...user, displayName: personName.trim() } as User);
+      // Never replace the Firebase User with a plain copy: spreading it
+      // drops its methods (getIdToken, reload...), which breaks sending.
+      // Reload the real user object instead.
+      await user.reload();
+      if (auth?.currentUser) setUser(auth.currentUser);
       setPersonName("");
     } catch (e: any) {
       setError(e.message || "تعذّر حفظ الاسم");

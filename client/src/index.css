@@ -78,6 +78,34 @@ input, textarea, select { font-family: inherit; }
   letter-spacing: 4px;
   color: #ffffff;
 }
+/* ---------- App logo: login + loading, light motion ---------- */
+/* Logo 1 (white robot with body) on the login screen and on the
+   refresh/loading screen. Motion is deliberately light: a slow
+   float, plus a soft glow pulse only while loading. */
+.login-logo {
+  width: 104px;
+  height: 104px;
+  border-radius: 26px;
+  display: block;
+  margin: 0 auto 14px;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(40, 120, 232, 0.35);
+  animation: logo-float 3.2s ease-in-out infinite;
+}
+.login-logo-loading {
+  animation: logo-float 2.4s ease-in-out infinite, logo-glow 2.4s ease-in-out infinite;
+}
+.loading-text { margin: 0; font-size: 15px; font-weight: 600; color: #dbe6f7; }
+@keyframes logo-float {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+@keyframes logo-glow {
+  0%, 100% { box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(40, 120, 232, 0.35), 0 0 24px rgba(40, 120, 232, 0.25); }
+  50% { box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(40, 120, 232, 0.55), 0 0 44px rgba(40, 120, 232, 0.5); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .login-logo, .login-logo-loading { animation: none; }
+}
 .login .gold-line {
   width: 56px;
   height: 2px;
@@ -285,6 +313,22 @@ input, textarea, select { font-family: inherit; }
   font-size: 16px;
   font-weight: 800;
   margin-top: 2px;
+}
+/* Chat icon (logo 4) without background: transparent PNG, so no
+   gold circle and no dark square behind it in the messages. */
+.avatar-img {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  object-fit: contain;
+  padding: 0;
+}
+.empty-mark-img {
+  width: 76px;
+  height: 76px;
+  object-fit: contain;
+  margin-bottom: 18px;
+  filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.35));
 }
 .msg { max-width: 82%; padding: 10px 14px; border-radius: 20px; line-height: 1.85; font-size: 15px; font-weight: 500; }
 .msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; }

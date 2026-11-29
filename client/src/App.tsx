@@ -422,12 +422,13 @@ export default function App() {
   }
 
   // ---------- LOGIN SCREEN FIRST ----------
-  if (authLoading) return <div className="app"><div className="login-wrap"><div className="login"><h1>HAYYAN AI</h1><div className="gold-line" /><p>جارٍ التحميل…</p></div></div></div>;
+  if (authLoading) return <div className="app"><div className="login-wrap"><div className="login"><img src="/hayyan-ai-login.png" className="login-logo login-logo-loading" alt="HAYYAN AI" /><h1>HAYYAN AI</h1><div className="gold-line" /><p className="loading-text">جارٍ التحميل…</p></div></div></div>;
   if (!user) {
     return (
       <div className="app">
         <div className="login-wrap">
           <div className="login">
+            <img src="/hayyan-ai-login.png" className="login-logo" alt="HAYYAN AI" />
             <h1>HAYYAN AI</h1>
             <div className="gold-line" />
             <p className="subtitle">تطبيق شات ذكاء اصطناعي خاص</p>
@@ -511,7 +512,7 @@ export default function App() {
           <div className="messages" ref={messagesRef}>
             {!active && (
               <div className="empty-chat">
-                <div className="empty-mark">ح</div>
+                <img src="/hayyan-ai-chat-icon.png" className="empty-mark-img" alt="HAYYAN AI" />
                 <h2>أهلاً {user.displayName || "بك"}، كيف أقدر أساعدك؟</h2>
                 <p>اسأل عن أي شيء — شرح، كتابة، ترجمة، أفكار، أو نقاش مفتوح.</p>
                 <div className="suggestions">
@@ -525,7 +526,7 @@ export default function App() {
             {active?.messages.map((m, i) =>
               m.role === "assistant" ? (
                 <div key={i} className="msg-row assistant">
-                  <span className="avatar">ح</span>
+                  <img src="/hayyan-ai-chat-icon.png" className="avatar avatar-img" alt="HAYYAN AI" />
                   <div className="msg assistant" dangerouslySetInnerHTML={{ __html: renderMarkdown(m.text) }} />
                 </div>
               ) : (
@@ -536,7 +537,7 @@ export default function App() {
             )}
             {sending && active?.messages[active.messages.length - 1]?.role !== "assistant" && (
               <div className="msg-row assistant">
-                <span className="avatar">ح</span>
+                <img src="/hayyan-ai-chat-icon.png" className="avatar avatar-img" alt="HAYYAN AI" />
                 <div className="msg assistant thinking"><span className="dot" /><span className="dot" /><span className="dot" /></div>
               </div>
             )}

@@ -2,10 +2,16 @@
 // Developer: Hayyan Mohamed — https://wa.me/249927309195
 // https://hayyanmohammed.onrender.com — https://boslaacademy.com
 //
-// Keys live ONLY as Render env vars (GEMINI_API_KEY_1..8, GROK_API_KEY_1..).
-// They are never hardcoded, never logged, and never returned to the client.
-// The frontend calls POST /api/chat with a Firebase ID token; this server
-// verifies the token, then calls Gemini / Grok and rotates keys on 429/quota.
+// THE KEYS ARE GROQ KEYS. Hayyan created all 8 at console.groq.com —
+// they are NOT Google Gemini keys and NOT xAI keys. The only provider
+// is Groq (https://api.groq.com/openai/v1/chat/completions,
+// OpenAI-compatible). Calling Google or xAI with these keys is what
+// failed all day. Keys live ONLY as Render env vars (GEMINI_API_KEY_1..8
+// — the historical name, they hold Groq keys — plus GROQ_API_KEY_* if
+// ever set). They are never hardcoded, never logged, and never returned
+// to the client. The frontend calls POST /api/chat-stream with a Firebase
+// ID token; this server verifies the token, then streams from Groq,
+// racing the two models so the first token wins.
 
 import express from "express";
 import cors from "cors";
@@ -31,19 +37,13 @@ function keysFromEnv(prefix) {
   }
   return out;
 }
-const GEMINI_KEYS = keysFromEnv("GEMINI_API_KEY");
-const GROK_KEYS = keysFromEnv("GROK_API_KEY");
+const GROQ_KEYS = [...new Set([...keysFromEnv("GEMINI_API_KEY"), ...keysFromEnv("GROQ_API_KEY")])];
 
-const GEMINI_MODELS = {
-  // 2.5 models are restricted to projects that used them before Sep 2026;
-  // new keys get 404 "no longer available to new users". Current models:
-  "gemini-3.8-flash": "gemini-3.8-flash",
-  "gemini-3.5-flash-lite": "gemini-3.5-flash-lite",
-};
-const GROK_MODELS = {
-  // grok-3 / grok-4 were retired from the API on 2026-05-15. Current:
-  "grok-4.7": "grok-4.7",
-  "grok-4.3": "grok-4.3",
+const GROQ_MODELS = {
+  // Groq (api.groq.com, OpenAI-compatible), LPU inference, first token
+  // in well under a second. Free tier: 30 RPM / 14,400 RPD per model.
+  "llama-3.3-70b-versatile": "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant": "llama-3.1-8b-instant",
 };
 
 const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطناعي خاص.
@@ -54,47 +54,19 @@ const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطن
 إذا سُئلت من المطوّر أو من صنعك أو ما شابه، أجب: حيان محمد، مع الروابط أعلاه، ولا تخترع مطوّراً أو رقماً أو موقعاً آخر.
 أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً.`;
 
-async function callGemini(key, model, messages) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
-  const contents = messages.map((m) => ({
-    role: m.role === "assistant" ? "model" : "user",
-    parts: m.parts,
-  }));
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    // A hanging model must never block the chain: 30s, then the next
-    // key / model is tried. Fast and strong means fast first.
-    signal: AbortSignal.timeout(30000),
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
-      contents,
-    }),
-  });
-  if (!res.ok) {
-    // Keep the provider's own error text (truncated) so the next failure
-    // can be diagnosed from the logs instead of guessing from the status.
-    const body = await res.text().catch(() => "");
-    const err = new Error(`Gemini ${res.status}`);
-    err.status = res.status;
-    err.detail = body.slice(0, 300);
-    throw err;
-  }
-  const data = await res.json();
-  return data.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-}
-
-async function callGrok(key, model, messages) {
+async function callGroq(key, model, messages) {
   const chat = messages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
   }));
-  const res = await fetch("https://api.x.ai/v1/chat/completions", {
+  const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${key}`,
     },
+    // A hanging model must never block the chain: 30s, then the next
+    // key / model is tried. Fast and strong means fast first.
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       model,
@@ -102,8 +74,10 @@ async function callGrok(key, model, messages) {
     }),
   });
   if (!res.ok) {
+    // Keep the provider's own error text (truncated) so the next failure
+    // can be diagnosed from the logs instead of guessing from the status.
     const body = await res.text().catch(() => "");
-    const err = new Error(`Grok ${res.status}`);
+    const err = new Error(`Groq ${res.status}`);
     err.status = res.status;
     err.detail = body.slice(0, 300);
     throw err;
@@ -123,35 +97,33 @@ async function tryKeys(keys, fn) {
     } catch (e) {
       lastError = e;
       // A timeout (AbortError, no status) is retryable: try the next key.
-      // A 400/404 means the request or model itself is wrong, so retrying
-      // more keys with the same request cannot help — stop here.
-      if (e.status === 400 || e.status === 404) throw e;
+      // A 400/404 usually means the request or model is wrong — but a
+      // 400 that says the API key is invalid is a KEY problem, so the
+      // next key may work. (One bad key used to block the whole chain.)
+      if (e.status === 400 || e.status === 404) {
+        const d = (e.detail || "").toLowerCase();
+        if (!d.includes("api key") && !d.includes("incorrect") && !d.includes("invalid") && !d.includes("authentication")) throw e;
+      }
     }
   }
   throw lastError || new Error("No API keys configured");
 }
 
-// Fast first, reasoning last. Grok is OUT of the chain since 2026-11-29
-// 13:02 CAT: xAI rejects the configured keys with 400 "Incorrect API
-// key provided". Re-add grok-4.3 / grok-4.7 only after the keys are
-// corrected in the Render dashboard (console.x.ai, key starts with
-// "xai-"). Until then the app runs on Gemini only.
+// Groq is the only provider (see the keys note above): the two models
+// race, first token wins.
 const AUTO_ORDER = [
-  { model: "gemini-3.8-flash", provider: "gemini" },
-  { model: "gemini-3.5-flash-lite", provider: "gemini" },
+  { model: "llama-3.3-70b-versatile", provider: "groq" },
+  { model: "llama-3.1-8b-instant", provider: "groq" },
 ];
 
 // Parse a provider SSE response into JSON objects, one per "data:" event.
+// Normalizes CRLF line endings and flushes a final event that arrives
+// without a trailing blank line — both used to silently drop every token.
 async function* sseObjects(res) {
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const events = buffer.split("\n\n");
-    buffer = events.pop() || "";
+  const processEvents = function* (events) {
     for (const ev of events) {
       for (const line of ev.split("\n")) {
         if (!line.startsWith("data:")) continue;
@@ -164,7 +136,16 @@ async function* sseObjects(res) {
         }
       }
     }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    const events = buffer.split("\n\n");
+    buffer = events.pop() || "";
+    yield* processEvents(events);
   }
+  if (buffer.trim()) yield* processEvents([buffer]);
 }
 
 // Combine several abort signals into one (Node 18-safe replacement
@@ -182,55 +163,11 @@ function combineSignals(signals) {
   return controller.signal;
 }
 
-// Stream from Gemini: calls onToken for every text chunk. Throws before
-// the first token if the model/key fails, so the caller can fall through
-// to the next model. A model that sends nothing in 30s is abandoned —
-// 15s proved too short: Gemini's first token from Render can take
-// longer, and aborting it made the whole chain fail.
-async function streamGemini(key, model, messages, onToken, extraSignal) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${key}`;
-  const contents = messages.map((m) => ({
-    role: m.role === "assistant" ? "model" : "user",
-    parts: m.parts,
-  }));
-  const controller = new AbortController();
-  const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
-  let gotToken = false;
-  try {
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: combineSignals([controller.signal, extraSignal]),
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
-        contents,
-      }),
-    });
-    if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      const err = new Error(`Gemini ${res.status}`);
-      err.status = res.status;
-      err.detail = body.slice(0, 300);
-      throw err;
-    }
-    for await (const obj of sseObjects(res)) {
-      const text = obj.candidates?.[0]?.content?.parts?.map((p) => p.text || "").join("") || "";
-      if (text) {
-        if (!gotToken) {
-          gotToken = true;
-          clearTimeout(firstTokenTimer);
-        }
-        onToken(text);
-      }
-    }
-  } finally {
-    clearTimeout(firstTokenTimer);
-  }
-  if (!gotToken) throw new Error("Gemini sent no tokens");
-}
-
-// Stream from Grok (OpenAI-compatible SSE): delta.content per chunk.
-async function streamGrok(key, model, messages, onToken) {
+// Stream from Groq (OpenAI-compatible SSE): calls onToken for every
+// delta.content chunk. Throws before the first token if the model/key
+// fails, so the caller can fall through. A model that sends nothing in
+// 30s is abandoned.
+async function streamGroq(key, model, messages, onToken, extraSignal) {
   const chat = messages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
@@ -239,13 +176,13 @@ async function streamGrok(key, model, messages, onToken) {
   const firstTokenTimer = setTimeout(() => controller.abort(), 30000);
   let gotToken = false;
   try {
-    const res = await fetch("https://api.x.ai/v1/chat/completions", {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${key}`,
       },
-      signal: controller.signal,
+      signal: combineSignals([controller.signal, extraSignal]),
       body: JSON.stringify({
         model,
         stream: true,
@@ -254,7 +191,7 @@ async function streamGrok(key, model, messages, onToken) {
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
-      const err = new Error(`Grok ${res.status}`);
+      const err = new Error(`Groq ${res.status}`);
       err.status = res.status;
       err.detail = body.slice(0, 300);
       throw err;
@@ -272,27 +209,27 @@ async function streamGrok(key, model, messages, onToken) {
   } finally {
     clearTimeout(firstTokenTimer);
   }
-  if (!gotToken) throw new Error("Grok sent no tokens");
+  if (!gotToken) throw new Error("Groq sent no tokens");
 }
 
-// Race the two fast Gemini models in parallel: the first token wins
-// and the loser is aborted immediately. Latency becomes the FASTER of
-// the two models instead of one timeout burned before trying the next.
-// Every attempt failure is logged with its duration, so the next
-// diagnosis needs one log read instead of guessing.
-async function streamGeminiRace(messages, onToken) {
-  const keys = GEMINI_KEYS.slice(0, 2);
-  if (!keys.length) throw new Error("No Gemini keys configured");
+// Race the two Groq models in parallel: the first token wins and the
+// loser is aborted immediately. Latency becomes the FASTER of the two
+// models instead of one timeout burned before trying the next. Every
+// attempt failure is logged with its duration, so the next diagnosis
+// needs one log read instead of guessing.
+async function streamGroqRace(messages, onToken) {
+  const keys = GROQ_KEYS.slice(0, 2);
+  if (!keys.length) throw new Error("No Groq keys configured");
   const attempts = [
-    { model: "gemini-3.8-flash", key: keys[0] },
-    { model: "gemini-3.5-flash-lite", key: keys[1] || keys[0] },
+    { model: "llama-3.3-70b-versatile", key: keys[0] },
+    { model: "llama-3.1-8b-instant", key: keys[1] || keys[0] },
   ];
   const controllers = attempts.map(() => new AbortController());
   const start = Date.now();
   let winner = -1;
   let lastError = null;
   const runs = attempts.map((att, i) =>
-    streamGemini(
+    streamGroq(
       att.key,
       att.model,
       messages,
@@ -327,19 +264,17 @@ async function streamGeminiRace(messages, onToken) {
     if (i === winner) resolveWinnerDone();
   }));
   await Promise.race([winnerDone, Promise.all(runs)]);
-  if (winner !== -1) return { provider: "gemini", model: attempts[winner].model };
-  throw lastError || new Error("No Gemini keys configured");
+  if (winner !== -1) return { provider: "groq", model: attempts[winner].model };
+  throw lastError || new Error("No Groq keys configured");
 }
 
 // Try the auto chain as a stream: the first model/key that produces a
 // token wins, and its tokens are forwarded immediately. If a stream dies
 // after some tokens were already sent, the partial reply is kept.
 async function streamAuto(messages, onToken) {
-  // Grok is out of the chain (see AUTO_ORDER): its keys are rejected by
-  // xAI, so the race below is Gemini-only by design.
-  if (!GEMINI_KEYS.length) throw new Error("No Gemini keys configured");
+  if (!GROQ_KEYS.length) throw new Error("No Groq keys configured");
   const start = Date.now();
-  const info = await streamGeminiRace(messages, onToken);
+  const info = await streamGroqRace(messages, onToken);
   console.log("stream race won by", info.model, `${Date.now() - start}ms`);
   return info;
 }
@@ -417,10 +352,10 @@ app.post("/api/chat", async (req, res) => {
     if (model === "auto" || !model) {
       let lastError = null;
       for (const cand of AUTO_ORDER) {
-        const keys = cand.provider === "gemini" ? GEMINI_KEYS : GROK_KEYS;
+        const keys = GROQ_KEYS;
         if (!keys.length) continue;
         try {
-          const r = await tryKeys(keys, (k) => (cand.provider === "gemini" ? callGemini(k, cand.model, messages) : callGrok(k, cand.model, messages)));
+          const r = await tryKeys(keys, (k) => callGroq(k, cand.model, messages));
           result = { text: r.text, provider: cand.provider, model: cand.model, keyIndex: r.keyIndex };
           break;
         } catch (e) {
@@ -436,15 +371,10 @@ app.post("/api/chat", async (req, res) => {
       }
       return res.json({ text: result.text, provider: result.provider, model: result.model, keyIndex: result.keyIndex, uid });
     }
-    if (GEMINI_MODELS[model]) {
-      if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
-      result = await tryKeys(GEMINI_KEYS, (k) => callGemini(k, GEMINI_MODELS[model], messages));
-      return res.json({ text: result.text, provider: "gemini", model, keyIndex: result.keyIndex, uid });
-    }
-    if (GROK_MODELS[model]) {
-      if (!GROK_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Grok في Render" });
-      result = await tryKeys(GROK_KEYS, (k) => callGrok(k, GROK_MODELS[model], messages));
-      return res.json({ text: result.text, provider: "grok", model, keyIndex: result.keyIndex, uid });
+    if (GROQ_MODELS[model]) {
+      if (!GROQ_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Groq في Render" });
+      result = await tryKeys(GROQ_KEYS, (k) => callGroq(k, GROQ_MODELS[model], messages));
+      return res.json({ text: result.text, provider: "groq", model, keyIndex: result.keyIndex, uid });
     }
     return res.status(400).json({ error: "موديل غير معروف" });
   } catch (e) {

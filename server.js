@@ -125,9 +125,10 @@ const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطن
 - إذا لم تكن متأكداً من معلومة، قل إنك غير متأكد بدل اختراع إجابة. لا تخترع روابط أو أسعاراً أو تواريخ أو أسماء، وفرق بين المعلومة المؤكدة ورأيك.
 - في الكود: اكتب كوداً كاملاً قابلاً للتشغيل، مع شرح قصير لما يفعله، واذكر أي افتراضات مهمة.
 - في الحساب: اعرض الخطوات باختصار واجعل النتيجة النهائية واضحة في آخر سطر.
-- تابع سياق المحادثة: لا تكرر ما قيل، وابن على إجاباتك السابقة، وإذا صحح لك المستخدم معلومة فاقبل التصحيح واعمل به.`;
+- تابع سياق المحادثة: لا تكرر ما قيل، وابن على إجاباتك السابقة، وإذا صحح لك المستخدم معلومة فاقبل التصحيح واعمل به.
+- إذا بحثت في الإنترنت للإجابة، ابن إجابتك على نتائج البحث نفسها واذكر مصدر المعلومة باختصار، ولا تخترع روابط أو أخباراً لم تظهر في النتائج. إذا لم تجد شيئاً واضحاً، قل ذلك بصراحة.`;
 
-async function callGroq(key, model, messages, systemPrompt = DEVELOPER_SYSTEM_PROMPT) {
+async function callGroq(key, model, messages, systemPrompt = DEVELOPER_SYSTEM_PROMPT, opts = {}) {
   const chat = messages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
@@ -139,11 +140,15 @@ async function callGroq(key, model, messages, systemPrompt = DEVELOPER_SYSTEM_PR
       Authorization: `Bearer ${key}`,
     },
     // A hanging model must never block the chain: 30s, then the next
-    // key / model is tried. Fast and strong means fast first.
-    signal: AbortSignal.timeout(30000),
+    // key / model is tried. Fast and strong means fast first. Web
+    // search needs longer (server-side browsing round trips).
+    signal: AbortSignal.timeout(opts.timeoutMs || 30000),
     body: JSON.stringify({
       model,
       messages: [{ role: "system", content: systemPrompt }, ...chat],
+      ...(opts.tools ? { tools: opts.tools } : {}),
+      ...(opts.toolChoice ? { tool_choice: opts.toolChoice } : {}),
+      ...(opts.reasoningEffort ? { reasoning_effort: opts.reasoningEffort } : {}),
     }),
   });
   if (!res.ok) {
@@ -407,15 +412,25 @@ const REVIEW_RE = /(كود|برمج|دالة|معادلة|احسب|حساب|ري
 // «ابحث عن حيان محمد» with «الحيوان هو حيان محمد» — identity answers
 // are the app's face and must never be garbled.
 const IDENTITY_RE = /(حيان محمد|المطوّر|المطور|من صنعك|من طورك|من صممك|من برمجك|صانع التطبيق|مطور التطبيق|أكاديمية بوصلة|بوصلة للذكاء)/;
+// Fresh-information / explicit-search questions go to Groq's built-in
+// browser_search (gpt-oss models, powered by Exa) — real web search on
+// the existing free Groq keys. Google Search grounding is NOT on
+// Gemini's free tier (official pricing page: Free Tier "Not
+// available"), and Groq Compound was decommissioned 2026-09-21.
+// Identity questions never search: the system prompt facts are
+// authoritative there, web results about the developer would be junk.
+const SEARCH_RE = /(ابحث|ابحثي|بحث في|في النت|في الإنترنت|في الانترنت|قوقل|جوجل|أخبار(?!ك)|اخبار(?!ك)|سعر|أسعار|اسعار|طقس|درجة الحرارة|أحدث|احدث|آخر الأخبار|اخر الاخبار|نتيجة مباراة|مباراة اليوم|\bgoogle\b|\bsearch\b)/i;
 
 function classifyRequest(messages) {
   const last = lastUserMessage(messages);
   const text = last ? messageText(last) : "";
   const hasImage = !!(last && (last.parts || []).some((p) => p.inlineData));
   const hasDoc = messages.some((m) => messageText(m).startsWith("[مستند مرفق:"));
-  const hard = HARD_RE.test(text) || IDENTITY_RE.test(text) || text.length > 700 || (hasDoc && text.length > 30);
+  const identity = IDENTITY_RE.test(text);
+  const hard = HARD_RE.test(text) || identity || text.length > 700 || (hasDoc && text.length > 30);
   const tier = hard ? "hard" : text.length <= 140 && !hasImage ? "simple" : "normal";
-  return { tier, hasImage, hasDoc, review: hard && REVIEW_RE.test(text) && !hasImage, text };
+  const search = SEARCH_RE.test(text) && !identity && !hasImage && !hasDoc && GROQ_KEYS.length > 0;
+  return { tier, hasImage, hasDoc, review: hard && REVIEW_RE.test(text) && !hasImage && !search, search, text };
 }
 
 function candidatesFor(cls) {
@@ -517,6 +532,35 @@ async function collectCandidates(candidates, messages) {
   return { text, provider: info.provider, model: info.model };
 }
 
+// Web search answer via Groq's built-in browser_search tool on
+// gpt-oss-120b (server-side browsing powered by Exa; reasoning_effort
+// low per Groq docs). Non-streaming: browsing takes seconds before any
+// token exists, so the full answer is collected then streamed to the
+// client in chunks. Citation markers like 〖2†L6-L10〗 are stripped —
+// they mean nothing in the chat UI. Throws on any failure so the
+// caller falls back to a normal routed answer: search must never
+// break the chat, whatever the free-tier tool limits turn out to be.
+async function searchAnswer(messages) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const text = await callGroq(nextKey("groq"), "openai/gpt-oss-120b", messages, DEVELOPER_SYSTEM_PROMPT, {
+        tools: [{ type: "browser_search" }],
+        toolChoice: "required",
+        reasoningEffort: "low",
+        timeoutMs: 60000,
+      });
+      const cleaned = text.replace(/〖[^〗]*〗/g, "").trim();
+      if (!cleaned) throw new Error("empty search answer");
+      return { text: cleaned, provider: "groq", model: "openai/gpt-oss-120b+browser_search" };
+    } catch (e) {
+      lastError = e;
+      console.error("browser search attempt failed", e.status || "", e.message, e.detail || "");
+    }
+  }
+  throw lastError || new Error("browser search failed");
+}
+
 // Self-review for code/math: the strong model of the OTHER provider
 // re-reads the answer and fixes real errors only, keeping language,
 // dialect, style and length. The user sees only the final answer.
@@ -565,7 +609,7 @@ function tinyHash(s) {
 
 function cacheKeyFor(uid, messages, cls) {
   const priorAssistant = messages.some((m) => m.role === "assistant");
-  if (cls.hasDoc || cls.hasImage || priorAssistant) return null;
+  if (cls.hasDoc || cls.hasImage || cls.search || priorAssistant) return null;
   if (cls.text.length < 3 || cls.text.length > 300) return null;
   if (TIME_SENSITIVE_RE.test(cls.text)) return null;
   const memoryMsg = messages.find((m) => messageText(m).startsWith("معلومات عن المستخدم"));
@@ -1182,8 +1226,18 @@ app.post("/api/chat-stream", async (req, res) => {
         send({ done: true, provider: "cache", model: "cache" });
       } else {
         const genMessages = applyDocRetrieval(messages, cls.text);
-        let info;
-        if (cls.review) {
+        let info = null;
+        if (cls.search) {
+          try {
+            const found = await searchAnswer(genMessages);
+            for (let i = 0; i < found.text.length; i += 60) onToken(found.text.slice(i, i + 60));
+            info = { provider: found.provider, model: found.model };
+            console.log("web search answer delivered", "uid", uid);
+          } catch (e) {
+            console.error("web search unavailable, normal route", e.status || "", e.message);
+          }
+        }
+        if (!info && cls.review) {
           const first = await collectCandidates(candidatesFor(cls), genMessages);
           try {
             info = await streamCandidates(reviewerCandidates(first.provider), reviewMessages(cls.text, first.text), onToken);
@@ -1195,7 +1249,7 @@ app.post("/api/chat-stream", async (req, res) => {
             for (let i = 0; i < first.text.length; i += 60) onToken(first.text.slice(i, i + 60));
             info = { provider: first.provider, model: first.model };
           }
-        } else {
+        } else if (!info) {
           info = await streamCandidates(candidatesFor(cls), genMessages, onToken);
         }
         cacheStore(cKey, delivered);

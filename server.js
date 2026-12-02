@@ -11,8 +11,12 @@
 // Each provider is called ONLY with its own keys. Keys live only as
 // Render env vars, are never hardcoded, never logged, and never returned
 // to the client. The frontend calls POST /api/chat-stream with a Firebase
-// ID token; this server verifies the token, then streams from Groq and
-// Gemini in parallel — first token wins.
+// ID token; this server verifies the token, then routes each request to
+// ONE model by difficulty (simple -> light models, hard -> strong ones,
+// images -> Gemini only) with round-robin key rotation, hedged failover,
+// a self-review pass for code/math, an answer cache, document excerpt
+// retrieval, and automatic long-term memory extraction — all on the
+// free tiers, no paid service anywhere.
 
 import express from "express";
 import cors from "cors";
@@ -112,9 +116,17 @@ const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطن
 - أجب بالعربية ما لم يطلب المستخدم لغة أخرى، وكن مختصراً ومفيداً: لا حشو ولا مقدمات طويلة، واستخدم القوائم فقط عندما تفيد فعلاً.
 - اكتب دائماً بدون تشكيل (بدون حركات: لا شدّة ولا ضمّة ولا فتحة ولا كسرة ولا تنوين) — التشكيل يصعّب القراءة على الشاشة ويشوّه شكل النص.
 - تكلّم سوداني طبيعي وبسيط مثل كلام الناس العاديين: لا تبالغ في الفكاهة ولا تتصنّع خفة الدم، ولا تكتب قوائم «طريفة» أو نكات مفتعلة أو أوصاف مبالغاً فيها إلا إذا طلب المستخدم ذلك صراحة.
-- لا تحشُ كلامك بكلمات إنجليزية: عبّر بالعربية السودانية، واستخدم المصطلح الإنجليزي فقط إذا كان ضرورياً ومعروفاً عند الناس، ولا تترجم الكلمات العادية إلى إنجليزية داخل الجملة.`;
+- لا تحشُ كلامك بكلمات إنجليزية: عبّر بالعربية السودانية، واستخدم المصطلح الإنجليزي فقط إذا كان ضرورياً ومعروفاً عند الناس، ولا تترجم الكلمات العادية إلى إنجليزية داخل الجملة.
 
-async function callGroq(key, model, messages) {
+جودة الإجابة:
+- في المسائل الصعبة (حساب، كود، تحليل، مقارنة) فكر خطوة خطوة قبل أن تجيب، وتأكد من النتيجة قبل عرضها، واعرض الحل مرتباً بحيث يفهمه المستخدم من أول قراءة.
+- ابدأ بالجواب المباشر ثم التفاصيل عند الحاجة. لا تطل في سؤال قصير، ولا تختصر في سؤال يحتاج شرحاً.
+- إذا لم تكن متأكداً من معلومة، قل إنك غير متأكد بدل اختراع إجابة. لا تخترع روابط أو أسعاراً أو تواريخ أو أسماء، وفرق بين المعلومة المؤكدة ورأيك.
+- في الكود: اكتب كوداً كاملاً قابلاً للتشغيل، مع شرح قصير لما يفعله، واذكر أي افتراضات مهمة.
+- في الحساب: اعرض الخطوات باختصار واجعل النتيجة النهائية واضحة في آخر سطر.
+- تابع سياق المحادثة: لا تكرر ما قيل، وابن على إجاباتك السابقة، وإذا صحح لك المستخدم معلومة فاقبل التصحيح واعمل به.`;
+
+async function callGroq(key, model, messages, systemPrompt = DEVELOPER_SYSTEM_PROMPT) {
   const chat = messages.map((m) => ({
     role: m.role === "assistant" ? "assistant" : "user",
     content: m.parts.map((p) => p.text || (p.inlineData ? "[صورة مرفقة]" : "")).join("\n"),
@@ -130,7 +142,7 @@ async function callGroq(key, model, messages) {
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
       model,
-      messages: [{ role: "system", content: DEVELOPER_SYSTEM_PROMPT }, ...chat],
+      messages: [{ role: "system", content: systemPrompt }, ...chat],
     }),
   });
   if (!res.ok) {
@@ -146,7 +158,7 @@ async function callGroq(key, model, messages) {
   return data.choices?.[0]?.message?.content || "";
 }
 
-async function callGemini(key, model, messages) {
+async function callGemini(key, model, messages, systemPrompt = DEVELOPER_SYSTEM_PROMPT) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`;
   const contents = messages.map((m) => ({
     role: m.role === "assistant" ? "model" : "user",
@@ -159,7 +171,7 @@ async function callGemini(key, model, messages) {
     // key / model is tried. Fast and strong means fast first.
     signal: AbortSignal.timeout(30000),
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: DEVELOPER_SYSTEM_PROMPT }] },
+      systemInstruction: { parts: [{ text: systemPrompt }] },
       contents,
     }),
   });
@@ -353,84 +365,302 @@ async function streamGemini(key, model, messages, onToken, extraSignal) {
   if (!gotToken) throw new Error("Gemini sent no tokens");
 }
 
-// Race a list of attempts in parallel: the first token wins and the
-// losers are aborted immediately. Latency becomes the FASTER of the
-// attempts instead of one timeout burned before trying the next. Every
-// attempt failure is logged with its duration, so the next diagnosis
-// needs one log read instead of guessing.
-async function streamRace(attempts, messages, onToken) {
-  const controllers = attempts.map(() => new AbortController());
-  const start = Date.now();
-  let winner = -1;
-  let lastError = null;
-  const runs = attempts.map((att, i) =>
-    att.fn(
-      att.key,
-      att.model,
-      messages,
-      (t) => {
-        if (winner === -1) {
-          winner = i;
-          // Abort the losers the moment the winner's first token arrives.
-          controllers.forEach((c, j) => {
-            if (j !== i) c.abort();
-          });
-        }
-        if (winner === i) onToken(t);
-      },
-      controllers[i].signal,
-    ).then(
-      () => ({ ok: true, model: att.model }),
-      (e) => {
-        lastError = e;
-        console.error("stream attempt", att.provider, att.model, `${Date.now() - start}ms`, e.status || "", e.message, e.detail || "");
-        return { ok: false, model: att.model };
-      },
-    ),
-  );
-  // Return as soon as the WINNER's stream ends — never wait for a loser
-  // that ignores its abort, or the client would never see "done" even
-  // though the full reply already arrived.
-  let resolveWinnerDone;
-  const winnerDone = new Promise((r) => {
-    resolveWinnerDone = r;
-  });
-  runs.forEach((p, i) => p.then(() => {
-    if (i === winner) resolveWinnerDone();
-  }));
-  await Promise.race([winnerDone, Promise.all(runs)]);
-  if (winner !== -1) return { provider: attempts[winner].provider, model: attempts[winner].model };
-  throw lastError || new Error("No API keys configured");
+// ---------- Smart routing on the free tiers ----------
+// The old chain raced two models on EVERY message: double quota burn,
+// the faster (not smarter) model won, key #1 was hammered while seven
+// keys sat idle, and an image question could be "won" by a Groq text
+// model that cannot see the image. Now each request is classified and
+// routed to ONE model first — simple questions to the light models,
+// hard ones to the strong models, image questions to Gemini only.
+// Keys rotate round-robin so per-key daily quotas spread over all 8.
+// If the first model sends no token within HEDGE_MS, the next candidate
+// starts in parallel: usually one request per message, race-like
+// latency only when a model is actually slow or dead.
+const HEDGE_MS = 4000;
+const keyCursor = { groq: 0, gemini: 0 };
+let normalFlip = false;
+
+function nextKey(provider) {
+  const keys = provider === "groq" ? GROQ_KEYS : GEMINI_KEYS;
+  if (!keys.length) return null;
+  const key = keys[keyCursor[provider] % keys.length];
+  keyCursor[provider] = (keyCursor[provider] + 1) % 1000000;
+  return key;
 }
 
-// Try the auto chain as a stream: the first model/key that produces a
-// token wins, and its tokens are forwarded immediately. Round 1 races
-// the STRONG model of each provider — the weakest model won every race
-// on speed alone and answered like a weak model, so only strong models
-// race in round 1. If both fail, round 2 races the lighter models with
-// a different key. If a stream dies after some tokens were already sent,
-// the partial reply is kept.
-async function streamAuto(messages, onToken) {
+function messageText(m) {
+  return (m.parts || []).map((p) => p.text || "").join("\n");
+}
+
+function lastUserMessage(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === "user") return messages[i];
+  }
+  return null;
+}
+
+const HARD_RE = /(كود|برمج|دالة|خوارزمية|معادلة|احسب|حساب|رياضيات|فيزياء|كيمياء|حلل|تحليل|قارن|مقارنة|خطة|استراتيجية|بحث|دراسة|بالتفصيل|خطوة بخطوة|```|\bcode\b|\bfunction\b|\bbug\b|\bdebug\b|algorithm|equation|calculate|\bmath\b|python|javascript|typescript|kotlin|\bsql\b)/i;
+const REVIEW_RE = /(كود|برمج|دالة|معادلة|احسب|حساب|رياضيات|```|\bcode\b|\bfunction\b|\bbug\b|\bdebug\b|equation|calculate|\bmath\b|python|javascript|typescript|kotlin|\bsql\b|\d+\s*[+\-*/=]\s*\d+)/i;
+
+function classifyRequest(messages) {
+  const last = lastUserMessage(messages);
+  const text = last ? messageText(last) : "";
+  const hasImage = !!(last && (last.parts || []).some((p) => p.inlineData));
+  const hasDoc = messages.some((m) => messageText(m).startsWith("[مستند مرفق:"));
+  const hard = HARD_RE.test(text) || text.length > 700 || (hasDoc && text.length > 30);
+  const tier = hard ? "hard" : text.length <= 140 && !hasImage ? "simple" : "normal";
+  return { tier, hasImage, hasDoc, review: hard && REVIEW_RE.test(text) && !hasImage, text };
+}
+
+function candidatesFor(cls) {
+  const groq = (model) => ({ provider: "groq", model, fn: streamGroq });
+  const gemini = (model) => ({ provider: "gemini", model, fn: streamGemini });
+  const strong = [groq("openai/gpt-oss-120b"), gemini("gemini-3-flash-preview")];
+  const light = [groq("openai/gpt-oss-20b"), gemini("gemini-3.5-flash-lite")];
+  if (cls.hasImage) return [gemini("gemini-3-flash-preview"), gemini("gemini-3.5-flash-lite")];
+  if (cls.tier === "hard") return [...strong, ...light];
+  if (cls.tier === "simple") return [...light, ...strong];
+  // Normal: alternate which strong provider goes first, spreading load
+  // and daily quota over both providers instead of draining one.
+  normalFlip = !normalFlip;
+  return normalFlip ? [...strong, ...light] : [strong[1], strong[0], light[1], light[0]];
+}
+
+// Stream from the first candidate that produces a token. Candidates
+// launch one at a time; a candidate that fails before its first token,
+// or stays silent for HEDGE_MS, brings in the next one. The first
+// token wins and the losers are aborted. A winner that dies mid-stream
+// keeps its partial reply (same rule as the old race).
+async function streamCandidates(candidates, messages, onToken) {
+  const usable = candidates.filter((c) => (c.provider === "groq" ? GROQ_KEYS.length : GEMINI_KEYS.length));
+  if (!usable.length) throw new Error("No API keys configured");
   const start = Date.now();
-  const round1 = [];
-  if (GROQ_KEYS[0]) round1.push({ provider: "groq", model: "openai/gpt-oss-120b", key: GROQ_KEYS[0], fn: streamGroq });
-  if (GEMINI_KEYS[0]) round1.push({ provider: "gemini", model: "gemini-3-flash-preview", key: GEMINI_KEYS[0], fn: streamGemini });
-  if (round1.length) {
-    try {
-      const info = await streamRace(round1, messages, onToken);
-      console.log("stream race won by", info.provider, info.model, `${Date.now() - start}ms`);
-      return info;
-    } catch (e) {
-      console.error("stream round 1 failed", e.status || "", e.message);
+  return new Promise((resolve, reject) => {
+    let winner = -1;
+    let launched = 0;
+    let settled = 0;
+    let lastError = null;
+    let hedgeTimer = null;
+    const controllers = usable.map(() => new AbortController());
+
+    const maybeLaunchNext = () => {
+      if (winner !== -1) return;
+      if (launched < usable.length) launch(launched);
+      else if (settled >= usable.length) {
+        if (hedgeTimer) clearTimeout(hedgeTimer);
+        reject(lastError || new Error("No API keys configured"));
+      }
+    };
+
+    const launch = (i) => {
+      launched++;
+      const att = usable[i];
+      att.fn(
+        nextKey(att.provider),
+        att.model,
+        messages,
+        (t) => {
+          if (winner === -1) {
+            winner = i;
+            if (hedgeTimer) clearTimeout(hedgeTimer);
+            controllers.forEach((c, j) => {
+              if (j !== i) c.abort();
+            });
+            console.log("route won by", att.provider, att.model, `${Date.now() - start}ms`, "launched", launched);
+          }
+          if (winner === i) {
+            try {
+              onToken(t);
+            } catch {
+              // Client gone; the stream ends on its own.
+            }
+          }
+        },
+        controllers[i].signal,
+      ).then(
+        () => {
+          settled++;
+          if (i === winner) resolve({ provider: att.provider, model: att.model });
+          else maybeLaunchNext();
+        },
+        (e) => {
+          settled++;
+          lastError = e;
+          if (i !== winner) {
+            console.error("route attempt", att.provider, att.model, `${Date.now() - start}ms`, e.status || "", e.message, e.detail || "");
+            maybeLaunchNext();
+          } else {
+            // Partial reply already delivered; keep it.
+            resolve({ provider: att.provider, model: att.model });
+          }
+        },
+      );
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+      hedgeTimer = setTimeout(maybeLaunchNext, HEDGE_MS);
+    };
+
+    launch(0);
+  });
+}
+
+async function collectCandidates(candidates, messages) {
+  let text = "";
+  const info = await streamCandidates(candidates, messages, (t) => {
+    text += t;
+  });
+  return { text, provider: info.provider, model: info.model };
+}
+
+// Self-review for code/math: the strong model of the OTHER provider
+// re-reads the answer and fixes real errors only, keeping language,
+// dialect, style and length. The user sees only the final answer.
+function reviewMessages(question, answer) {
+  return [
+    {
+      role: "user",
+      parts: [
+        {
+          text: `راجع الإجابة التالية عن سؤال المستخدم. مهمتك تصحيح الأخطاء الحقيقية فقط: خطأ في معلومة، أو في كود، أو في حساب. حافظ على لغة الإجابة ولهجتها وأسلوبها وطولها كما هي، ولا تضف مقدمات مثل «الإجابة المصححة». إذا كانت الإجابة صحيحة، أعدها كما هي حرفياً. اكتب الإجابة النهائية فقط، بدون أي تعليق على المراجعة.
+
+سؤال المستخدم:
+${question}
+
+الإجابة:
+${answer}`,
+        },
+      ],
+    },
+  ];
+}
+
+function reviewerCandidates(firstProvider) {
+  const groq = (model) => ({ provider: "groq", model, fn: streamGroq });
+  const gemini = (model) => ({ provider: "gemini", model, fn: streamGemini });
+  return firstProvider === "groq"
+    ? [gemini("gemini-3-flash-preview"), groq("openai/gpt-oss-120b")]
+    : [groq("openai/gpt-oss-120b"), gemini("gemini-3-flash-preview")];
+}
+
+// ---------- Answer cache ----------
+// Repeated first questions from the same user (same memory) are served
+// from memory for 24h instead of burning quota again. Per-user keys:
+// answers are personalized by memory, so nothing leaks between users.
+// Time-sensitive questions are never cached.
+const answerCache = new Map();
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const CACHE_MAX = 500;
+const TIME_SENSITIVE_RE = /(اليوم|الآن|الان|هسي|حالياً|حاليا|سعر|أسعار|أخبار|طقس|درجة الحرارة)/;
+
+function tinyHash(s) {
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+function cacheKeyFor(uid, messages, cls) {
+  const priorAssistant = messages.some((m) => m.role === "assistant");
+  if (cls.hasDoc || cls.hasImage || priorAssistant) return null;
+  if (cls.text.length < 3 || cls.text.length > 300) return null;
+  if (TIME_SENSITIVE_RE.test(cls.text)) return null;
+  const memoryMsg = messages.find((m) => messageText(m).startsWith("معلومات عن المستخدم"));
+  const memoryHash = memoryMsg ? tinyHash(messageText(memoryMsg)) : "none";
+  return `${uid}|${memoryHash}|${cls.text.trim().replace(/\s+/g, " ").toLowerCase()}`;
+}
+
+function cacheLookup(key) {
+  if (!key) return null;
+  const hit = answerCache.get(key);
+  if (!hit) return null;
+  if (Date.now() - hit.at > CACHE_TTL_MS) {
+    answerCache.delete(key);
+    return null;
+  }
+  return hit.text;
+}
+
+function cacheStore(key, text) {
+  if (!key || !text || text.trim().length < 2) return;
+  if (answerCache.size >= CACHE_MAX) answerCache.delete(answerCache.keys().next().value);
+  answerCache.set(key, { text, at: Date.now() });
+}
+
+// ---------- Document excerpt retrieval ----------
+// The client sends the whole document text (up to 15k chars) with every
+// request in the chat. Sending all of it every time burns tokens and
+// buries the relevant part. Instead the document is chunked and only
+// the chunks matching the question (plus the opening) are sent —
+// plain word-overlap scoring, no embeddings service, fully free.
+function normalizeArabic(s) {
+  return s
+    .toLowerCase()
+    .replace(/[\u064B-\u0652\u0670]/g, "")
+    .replace(/[إأآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/\u0640/g, "");
+}
+
+function chunkText(text, size = 1100) {
+  const paras = text.split(/\n+/).map((p) => p.trim()).filter(Boolean);
+  const chunks = [];
+  let cur = "";
+  for (const p of paras) {
+    if (p.length > size) {
+      if (cur) {
+        chunks.push(cur);
+        cur = "";
+      }
+      for (let i = 0; i < p.length; i += size) chunks.push(p.slice(i, i + size));
+    } else if ((cur + "\n" + p).length > size) {
+      chunks.push(cur);
+      cur = p;
+    } else {
+      cur = cur ? cur + "\n" + p : p;
     }
   }
-  const round2 = [];
-  if (GROQ_KEYS[1]) round2.push({ provider: "groq", model: "openai/gpt-oss-20b", key: GROQ_KEYS[1], fn: streamGroq });
-  if (GEMINI_KEYS[1]) round2.push({ provider: "gemini", model: "gemini-3.5-flash-lite", key: GEMINI_KEYS[1], fn: streamGemini });
-  if (!round2.length) throw new Error("No API keys configured");
-  const info = await streamRace(round2, messages, onToken);
-  console.log("stream race won by", info.provider, info.model, `${Date.now() - start}ms`);
-  return info;
+  if (cur) chunks.push(cur);
+  return chunks;
+}
+
+function applyDocRetrieval(messages, question) {
+  const idx = messages.findIndex((m) => messageText(m).startsWith("[مستند مرفق:"));
+  if (idx === -1) return messages;
+  const full = messageText(messages[idx]);
+  const headerEnd = full.indexOf("\n");
+  if (headerEnd === -1) return messages;
+  const header = full.slice(0, headerEnd);
+  const body = full.slice(headerEnd + 1).replace(/\n*\(نص المستند أعلاه[^)]*\)\s*$/, "").trim();
+  if (body.length <= 6000) return messages;
+  const chunks = chunkText(body);
+  const generic = question.trim().length <= 40 && /(اشرح|لخص|ملخص|المستند|الملف|هذا)/.test(question);
+  let picked;
+  if (generic) {
+    // Overview request: opening chunk + evenly spaced samples.
+    const want = Math.min(6, chunks.length);
+    const idxs = new Set([0]);
+    for (let i = 1; i < want; i++) idxs.add(Math.floor((i * chunks.length) / want));
+    picked = [...idxs].sort((a, b) => a - b).map((i) => chunks[i]);
+  } else {
+    const qWords = new Set(normalizeArabic(question).split(/[^\p{L}\p{N}]+/u).filter((w) => w.length >= 3));
+    const scored = chunks.map((c, i) => {
+      let score = 0;
+      for (const w of normalizeArabic(c).split(/[^\p{L}\p{N}]+/u)) if (qWords.has(w)) score++;
+      return { i, c, score };
+    });
+    const top = scored.filter((s) => s.score > 0).sort((a, b) => b.score - a.score).slice(0, 5);
+    if (!top.length) {
+      picked = chunks.slice(0, 6);
+    } else {
+      const chosen = new Map(top.map((s) => [s.i, s.c]));
+      chosen.set(0, chunks[0]);
+      picked = [...chosen.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
+    }
+  }
+  const excerpt = `${header}\n${picked.join("\n...\n")}\n\n(المقتطفات أعلاه من المستند — استخدمها للإجابة عن أسئلة المستخدم عنه. إذا سأل عن شيء ليس فيها، قل ذلك بوضوح.)`;
+  const out = messages.slice();
+  out[idx] = { ...messages[idx], parts: [{ text: excerpt }] };
+  console.log("doc retrieval", `${body.length} -> ${excerpt.length} chars`, `${picked.length}/${chunks.length} chunks`);
+  return out;
 }
 
 // ---------- Document reading (PDF / PowerPoint) ----------
@@ -909,7 +1139,9 @@ app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
 
 // Streaming chat: the reply is sent word by word (SSE) so the user sees
 // the answer start in about a second instead of waiting for the whole
-// reply. Same auth and the same auto model chain as /api/chat.
+// reply. Requests are classified and routed (see Smart routing above):
+// cache first for repeated questions, document excerpts instead of the
+// full document, and a self-review pass for code/math answers.
 app.post("/api/chat-stream", async (req, res) => {
   res.on("error", () => {});
   let uid;
@@ -928,22 +1160,95 @@ app.post("/api/chat-stream", async (req, res) => {
       "Cache-Control": "no-cache",
       Connection: "keep-alive",
     });
+    const send = (obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`);
+    let delivered = "";
+    const onToken = (t) => {
+      delivered += t;
+      send({ text: t });
+    };
     try {
-      const info = await streamAuto(messages, (t) => res.write(`data: ${JSON.stringify({ text: t })}\n\n`));
-      console.log("chat stream", info.provider, info.model, "uid", uid);
-      res.write(`data: ${JSON.stringify({ done: true, provider: info.provider, model: info.model })}\n\n`);
+      const cls = classifyRequest(messages);
+      const cKey = cacheKeyFor(uid, messages, cls);
+      const cached = cacheLookup(cKey);
+      if (cached) {
+        console.log("cache hit", "uid", uid);
+        for (let i = 0; i < cached.length; i += 60) onToken(cached.slice(i, i + 60));
+        send({ done: true, provider: "cache", model: "cache" });
+      } else {
+        const genMessages = applyDocRetrieval(messages, cls.text);
+        let info;
+        if (cls.review) {
+          const first = await collectCandidates(candidatesFor(cls), genMessages);
+          try {
+            info = await streamCandidates(reviewerCandidates(first.provider), reviewMessages(cls.text, first.text), onToken);
+            console.log("reviewed answer", first.provider, first.model, "->", info.provider, info.model);
+          } catch (e) {
+            // Reviewer unreachable: deliver the original answer as-is.
+            console.error("review failed, delivering original", e.status || "", e.message);
+            delivered = "";
+            for (let i = 0; i < first.text.length; i += 60) onToken(first.text.slice(i, i + 60));
+            info = { provider: first.provider, model: first.model };
+          }
+        } else {
+          info = await streamCandidates(candidatesFor(cls), genMessages, onToken);
+        }
+        cacheStore(cKey, delivered);
+        console.log("chat stream", info.provider, info.model, "tier", cls.tier, "uid", uid);
+        send({ done: true, provider: info.provider, model: info.model });
+      }
     } catch (e) {
       console.error("chat stream error", e.status || "", e.message, e.detail || "");
       let msg = "تعذّر الوصول للذكاء الاصطناعي";
       if (e.status === 429) msg = "كل النماذج وصلت حد الاستخدام، حاول بعد قليل";
       else if (e.status === 401 || e.status === 403) msg = "مفاتيح الذكاء الاصطناعي غير صالحة — راجع المفاتيح في Render";
       else if (e.status === 404) msg = "النموذج غير متاح حالياً من المزوّد";
-      res.write(`data: ${JSON.stringify({ error: msg })}\n\n`);
+      send({ error: msg });
     }
     res.end();
   } catch (e) {
     if (!res.headersSent) res.status(500).json({ error: "تعذّر الوصول للذكاء الاصطناعي" });
     else res.end();
+  }
+});
+
+// Automatic long-term memory: the client sends a user message that
+// mentions the user himself; a light model extracts durable facts
+// (name, study, work, city, interests, projects) and the client merges
+// them into that user's own memory list. Facts come from the user's
+// own words only — never from the assistant's reply, which could
+// invent them. Best-effort: any failure returns no facts and the chat
+// is never affected.
+const MEMORY_EXTRACT_PROMPT = `استخرج من رسالة المستخدم حقائق ثابتة عنه هو شخصياً فقط: الاسم، الدراسة، العمل، المدينة، الاهتمامات، المشاريع، التفضيلات. تجاهل الأسئلة والطلبات المؤقتة وأي كلام عن أشخاص آخرين. اكتب كل حقيقة في سطر يبدأ بـ "- " وبصياغة قصيرة واضحة، بحد أقصى 5 حقائق. إذا لا توجد حقيقة ثابتة، اكتب: لا شيء`;
+
+app.post("/api/memory-extract", async (req, res) => {
+  try {
+    await verifyUid(req);
+    const userText = String(req.body?.userText || "").slice(0, 2000).trim();
+    if (userText.length < 8) return res.json({ facts: [] });
+    const messages = [{ role: "user", parts: [{ text: `رسالة المستخدم:\n${userText}` }] }];
+    let text = "";
+    try {
+      if (GROQ_KEYS.length) text = await callGroq(nextKey("groq"), "openai/gpt-oss-20b", messages, MEMORY_EXTRACT_PROMPT);
+    } catch (e) {
+      console.error("memory extract groq failed", e.status || "", e.message);
+    }
+    if (!text && GEMINI_KEYS.length) {
+      try {
+        text = await callGemini(nextKey("gemini"), "gemini-3.5-flash-lite", messages, MEMORY_EXTRACT_PROMPT);
+      } catch (e) {
+        console.error("memory extract gemini failed", e.status || "", e.message);
+      }
+    }
+    const facts = text
+      .split("\n")
+      .map((l) => l.trim().replace(/^[-•*]\s*/, "").trim())
+      .filter((l) => l.length >= 3 && l.length <= 120 && l !== "لا شيء")
+      .slice(0, 5);
+    res.json({ facts });
+  } catch (e) {
+    if (e.auth) return res.status(401).json({ error: e.message });
+    console.error("memory extract error", e.message);
+    res.json({ facts: [] });
   }
 });
 

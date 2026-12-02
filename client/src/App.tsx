@@ -462,6 +462,41 @@ export default function App() {
     }
   }
 
+  // Automatic long-term memory: when the user says something about
+  // himself, the server extracts durable facts from his own words and
+  // they merge into his memory list (visible and deletable in the
+  // memory view, like manually added facts). Fire-and-forget: the
+  // chat never waits for it and never breaks if it fails.
+  const SELF_SIGNAL_RE = /(أنا|اسمي|عندي|أدرس|ادرس|أعمل|اعمل|أحب|احب|مشروعي|جامعتي|كليتي|مدينتي|أسكن|اسكن|عمري|مهنتي|وظيفتي|هوايتي|أفضل|افضل)/;
+  async function extractMemoryFacts(userText: string) {
+    try {
+      const token = await getToken();
+      const res = await fetch(`${API_URL}/api/memory-extract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ userText }),
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({} as any));
+      const incoming: string[] = Array.isArray(data.facts) ? data.facts : [];
+      if (!incoming.length) return;
+      setFacts((prev) => {
+        const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+        const seen = new Set(prev.map(norm));
+        const merged = [...prev];
+        for (const f of incoming) {
+          if (typeof f === "string" && f.trim() && !seen.has(norm(f))) {
+            merged.push(f.trim());
+            seen.add(norm(f));
+          }
+        }
+        return merged.slice(-40);
+      });
+    } catch {
+      // Best-effort only; chat never depends on memory extraction.
+    }
+  }
+
   // Stream a text reply for this history and grow it on screen token
   // by token. Used by send().
   async function streamReply(chat: Chat, history: Msg[]) {
@@ -566,6 +601,12 @@ export default function App() {
       }
     }
     if (!started) throw new Error("تعذّر الوصول للذكاء الاصطناعي");
+    // The reply is complete: if the user mentioned himself, learn from
+    // it in the background (respects the memory toggle).
+    const lastUserText = history[history.length - 1]?.text || "";
+    if (useMemory && lastUserText.length >= 8 && SELF_SIGNAL_RE.test(lastUserText)) {
+      void extractMemoryFacts(lastUserText);
+    }
   }
 
   // Generate an image with Nano Banana (/api/image). With an attached

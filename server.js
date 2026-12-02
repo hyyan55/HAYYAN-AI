@@ -104,6 +104,7 @@ const DEVELOPER_SYSTEM_PROMPT = `أنت HAYYAN AI، مساعد ذكاء اصطن
 موقعه الشخصي: https://hayyanmohammed.onrender.com
 أكاديميته: أكاديمية بوصلة للذكاء الاصطناعي — https://boslaacademy.com
 إذا سُئلت من المطوّر أو من صنعك أو ما شابه، أجب: حيان محمد، مع الروابط أعلاه، ولا تخترع مطوّراً أو رقماً أو موقعاً آخر.
+عند ذكر صانع التطبيق قل دائماً بالنص: المطوّر حيان محمد. كلمة «المطوّر» تُكتب هكذا دائماً ولا تُستبدل بأي كلمة أخرى أبداً.
 تم تطوير هذا التطبيق في نوفمبر 2026 على يد حيان محمد. إذا سُئلت متى تم تطويرك أو كم عمرك أو متين اتطورت، أجب: نوفمبر 2026. لا تخترع تواريخ أو سنوات أبداً — لا 2023 ولا 2024 ولا غيرها.
 
 كيف ترد بذكاء:
@@ -401,13 +402,18 @@ function lastUserMessage(messages) {
 
 const HARD_RE = /(كود|برمج|دالة|خوارزمية|معادلة|احسب|حساب|رياضيات|فيزياء|كيمياء|حلل|تحليل|قارن|مقارنة|خطة|استراتيجية|بحث|دراسة|بالتفصيل|خطوة بخطوة|```|\bcode\b|\bfunction\b|\bbug\b|\bdebug\b|algorithm|equation|calculate|\bmath\b|python|javascript|typescript|kotlin|\bsql\b)/i;
 const REVIEW_RE = /(كود|برمج|دالة|معادلة|احسب|حساب|رياضيات|```|\bcode\b|\bfunction\b|\bbug\b|\bdebug\b|equation|calculate|\bmath\b|python|javascript|typescript|kotlin|\bsql\b|\d+\s*[+\-*/=]\s*\d+)/i;
+// Questions about the developer / academy identity always go to the
+// strong models, however short they are: a light model once answered
+// «ابحث عن حيان محمد» with «الحيوان هو حيان محمد» — identity answers
+// are the app's face and must never be garbled.
+const IDENTITY_RE = /(حيان محمد|المطوّر|المطور|من صنعك|من طورك|من صممك|من برمجك|صانع التطبيق|مطور التطبيق|أكاديمية بوصلة|بوصلة للذكاء)/;
 
 function classifyRequest(messages) {
   const last = lastUserMessage(messages);
   const text = last ? messageText(last) : "";
   const hasImage = !!(last && (last.parts || []).some((p) => p.inlineData));
   const hasDoc = messages.some((m) => messageText(m).startsWith("[مستند مرفق:"));
-  const hard = HARD_RE.test(text) || text.length > 700 || (hasDoc && text.length > 30);
+  const hard = HARD_RE.test(text) || IDENTITY_RE.test(text) || text.length > 700 || (hasDoc && text.length > 30);
   const tier = hard ? "hard" : text.length <= 140 && !hasImage ? "simple" : "normal";
   return { tier, hasImage, hasDoc, review: hard && REVIEW_RE.test(text) && !hasImage, text };
 }

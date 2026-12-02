@@ -458,7 +458,7 @@ input, textarea, select { font-family: inherit; }
   .empty-mark-blink, .empty-mark-wink { animation: none; }
 }
 .msg { max-width: 82%; padding: 10px 14px; border-radius: 20px; line-height: 1.85; font-size: 15px; font-weight: 500; }
-.msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; }
+.msg.user { background: #2878e8; color: #ffffff; white-space: pre-wrap; border-start-end-radius: 6px; overflow-wrap: anywhere; }
 .msg-user-wrap .msg.user { max-width: 100%; }
 /* Assistant replies sit in a soft card with the avatar outside it, so
    the text and its tools read as one neat block instead of loose text
@@ -467,7 +467,7 @@ input, textarea, select { font-family: inherit; }
 .assistant-card .msg-actions { border-top: 1px solid #e6e9f0; margin-top: 10px; padding-top: 8px; }
 .assistant-card .action-btn { color: #5b6b8c; }
 .assistant-card .action-btn:hover { color: #101d35; }
-.msg.assistant { background: transparent; border: 0; padding: 0; max-width: 100%; font-size: 17px; line-height: 1.9; color: #1a2b4a; }
+.msg.assistant { background: transparent; border: 0; padding: 0; max-width: 100%; font-size: 17px; line-height: 1.9; color: #1a2b4a; overflow-wrap: anywhere; }
 .msg.assistant.thinking { display: flex; gap: 5px; align-items: center; padding-top: 10px; }
 .msg.assistant.thinking .dot { width: 7px; height: 7px; border-radius: 50%; background: #2878e8; animation: think 1.2s ease-in-out infinite; }
 .msg.assistant.thinking .dot:nth-child(2) { animation-delay: 0.15s; }

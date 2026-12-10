@@ -308,6 +308,19 @@ export default function App() {
   const [adminMsg, setAdminMsg] = useState("");
   const [adminBusy, setAdminBusy] = useState(false);
   const [toast, setToast] = useState("");
+  // Offline state: the bundled app must never show a browser error
+  // page. When the connection drops we show an in-app Arabic notice
+  // (history stays visible from local storage) and it disappears by
+  // itself when the connection returns.
+  const [online, setOnline] = useState(() => navigator.onLine);
+  useEffect(() => {
+    const goOnline = () => { setOnline(true); setError(""); void fetchMe(); };
+    const goOffline = () => setOnline(false);
+    window.addEventListener("online", goOnline);
+    window.addEventListener("offline", goOffline);
+    return () => { window.removeEventListener("online", goOnline); window.removeEventListener("offline", goOffline); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fileRef = useRef<HTMLInputElement>(null);
 
@@ -750,6 +763,7 @@ export default function App() {
   // Text replies have no regenerate button — it appears on images only.
   async function regenerateImage(idx: number) {
     if (!active || sending) return;
+    if (!navigator.onLine) { setOnline(false); setError("لا يوجد اتصال بالإنترنت — تحقق من الاتصال وحاول مرة أخرى"); return; }
     const msgs = active.messages;
     const imgMsg = msgs[idx];
     if (!imgMsg || imgMsg.role !== "assistant" || !imgMsg.image) return;
@@ -775,6 +789,7 @@ export default function App() {
 
   async function send(preset?: string) {
     if (attachLoading) return;
+    if (!navigator.onLine) { setOnline(false); setError("لا يوجد اتصال بالإنترنت — تحقق من الاتصال وحاول مرة أخرى"); return; }
     const rawText = (preset ?? input).trim();
     if (!rawText && !attach && !pendingDoc) return;
     if (!API_URL) {
@@ -823,7 +838,8 @@ export default function App() {
         await streamReply(chat, history);
       }
     } catch (e: any) {
-      setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
+      if (!navigator.onLine) { setOnline(false); setError("لا يوجد اتصال بالإنترنت — تحقق من الاتصال وحاول مرة أخرى"); }
+      else setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
     } finally {
       setSending(false);
       void fetchMe(); // keep the banner/drawer usage counts current
@@ -973,11 +989,23 @@ export default function App() {
     if (confirm("حذف كل الذاكرة؟ لا يمكن التراجع عن هذا.")) setFacts([]);
   }
 
+  const offlineBanner = !online ? (
+    <div className="offline-banner" role="alert">
+      <img src="/hayyan-ai-chat-icon.png" className="offline-img" alt="" aria-hidden="true" />
+      <div className="offline-text">
+        <strong>لا يوجد اتصال بالإنترنت</strong>
+        <span>محادثاتك محفوظة هنا، والردود تحتاج اتصالاً</span>
+      </div>
+      <button className="offline-retry" onClick={() => { setOnline(navigator.onLine); if (navigator.onLine) { setError(""); void fetchMe(); } }}>حاول مرة أخرى</button>
+    </div>
+  ) : null;
+
   // ---------- LOGIN SCREEN FIRST ----------
   if (authLoading) return <div className="app"><div className="login-wrap"><div className="login"><img src="/hayyan-ai-login.png" className="login-logo login-logo-loading" alt="HAYYAN AI" /><h1>HAYYAN AI</h1><div className="gold-line" /><p className="loading-text">جارٍ التحميل…</p></div></div></div>;
   if (!user) {
     return (
       <div className="app">
+        {offlineBanner}
         <div className="login-wrap">
           <div className="login">
             <img src="/hayyan-ai-login.png" className="login-logo" alt="HAYYAN AI" />
@@ -1047,6 +1075,7 @@ export default function App() {
           دردشة جديدة
         </button>
       </header>
+      {offlineBanner}
 
       {drawer && <div className="backdrop" onClick={() => setDrawer(false)} />}
       <aside className={`drawer ${drawer ? "open" : ""}`}>

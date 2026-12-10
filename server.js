@@ -32,9 +32,29 @@ const PORT = process.env.PORT || 3000;
 
 // Firebase Admin: verifies ID tokens. Uses Application Default Credentials
 // on Render when FIREBASE_PROJECT_ID is set; no service-account file in repo.
-if (process.env.FIREBASE_PROJECT_ID && !admin.apps.length) {
-  admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
+// Paid tier (SaaS): Firestore via a service account supplied ONLY as
+// the FIREBASE_SERVICE_ACCOUNT_JSON env var on Render. Until that var
+// exists, billingConfigured is false and enforcement stays OFF for
+// everyone (nobody gets locked out before setup is finished).
+let billingConfigured = false;
+if (!admin.apps.length) {
+  const saJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || "";
+  if (saJson) {
+    try {
+      const sa = JSON.parse(saJson);
+      admin.initializeApp({ credential: admin.credential.cert(sa), projectId: sa.project_id || process.env.FIREBASE_PROJECT_ID });
+      billingConfigured = true;
+    } catch (e) {
+      console.error("FIREBASE_SERVICE_ACCOUNT_JSON invalid, billing off:", e.message);
+      if (process.env.FIREBASE_PROJECT_ID) admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
+    }
+  } else if (process.env.FIREBASE_PROJECT_ID) {
+    admin.initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
+  }
 }
+const db = billingConfigured ? admin.firestore() : null;
+const ADMIN_EMAILS = (process.env.ADMIN_EMAILS || "hyyanmohamed55@gmail.com")
+  .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
 
 function keysFromEnv(prefix) {
   const out = [];
@@ -60,12 +80,12 @@ const CF_API_TOKEN = process.env.CLOUDFLARE_API_TOKEN || "";
 // a bad token throws; when it is not configured (local smoke tests),
 // the request is treated as anonymous. Thrown errors carry .auth so
 // the handlers can answer 401 instead of a generic 500.
-async function verifyUid(req) {
+async function verifyUser(req) {
   const authHeader = req.headers.authorization || "";
   const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : null;
   if (admin.apps.length && token) {
     const decoded = await admin.auth().verifyIdToken(token);
-    return decoded.uid;
+    return { uid: decoded.uid, email: (decoded.email || "").toLowerCase(), name: decoded.name || "" };
   }
   if (admin.apps.length && !token) {
     const err = new Error("سجّل الدخول أولاً");
@@ -73,7 +93,93 @@ async function verifyUid(req) {
     err.status = 401;
     throw err;
   }
-  return "anonymous";
+  return { uid: "anonymous", email: "", name: "" };
+}
+async function verifyUid(req) { return (await verifyUser(req)).uid; }
+
+// ---------- Paid tier: plans, subscriptions, daily usage ----------
+const PLAN_LIMITS = {
+  free: { chat: 25, files: 2, images: 1 },
+  pro: { chat: 500, files: 50, images: 20 },
+};
+const FEATURE_AR = { chat: "رسائل اليوم", files: "ملفات اليوم", images: "صور اليوم" };
+function isAdminUser(user) { return !!user.email && ADMIN_EMAILS.includes(user.email); }
+// Calendar months from the activation day: activated 10 Dec, 1 month
+// expires 10 Jan; month-end clamps (31 Jan + 1 month -> 28/29 Feb).
+function addMonths(date, months) {
+  const d = new Date(date);
+  const day = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + months);
+  const lastDay = new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate();
+  d.setDate(Math.min(day, lastDay));
+  return d;
+}
+function khartoumDay() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Khartoum", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+const planCache = new Map(); // email -> {plan, expiresAt, activatedAt, at}
+async function getSubscription(user) {
+  if (isAdminUser(user)) return { plan: "pro", expiresAt: null, activatedAt: null, effective: "pro" };
+  if (!billingConfigured || !user.email) return { plan: "free", expiresAt: null, activatedAt: null, effective: "pro" };
+  const hit = planCache.get(user.email);
+  if (hit && Date.now() - hit.at < 60000) return hit.value;
+  let value = { plan: "free", expiresAt: null, activatedAt: null, effective: "free" };
+  try {
+    const snap = await db.collection("subscriptions").doc(user.email).get();
+    if (snap.exists) {
+      const d = snap.data();
+      const exp = d.expiresAt?.toDate ? d.expiresAt.toDate() : d.expiresAt ? new Date(d.expiresAt) : null;
+      const act = d.activatedAt?.toDate ? d.activatedAt.toDate() : d.activatedAt ? new Date(d.activatedAt) : null;
+      if (d.plan === "pro" && exp && exp.getTime() > Date.now()) {
+        value = { plan: "pro", expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "pro" };
+      } else if (exp) {
+        value = { plan: "free", expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "free" };
+      }
+    }
+  } catch (e) {
+    // Firestore hiccup must never lock paying/free users out entirely:
+    // fall back to free limits for this request, log the cause.
+    console.error("subscription lookup failed", e.message);
+  }
+  planCache.set(user.email, { value, at: Date.now() });
+  return value;
+}
+async function getUsage(uid) {
+  if (!billingConfigured) return { chat: 0, files: 0, images: 0 };
+  try {
+    const snap = await db.collection("usage").doc(`${uid}_${khartoumDay()}`).get();
+    const d = snap.exists ? snap.data() : {};
+    return { chat: d.chat || 0, files: d.files || 0, images: d.images || 0 };
+  } catch (e) { console.error("usage read failed", e.message); return { chat: 0, files: 0, images: 0 }; }
+}
+// Check today's counter BEFORE serving and increment atomically.
+// Throws {planLimit:true} when the daily limit is reached.
+async function checkAndCount(user, sub, feature) {
+  if (!billingConfigured || isAdminUser(user)) return;
+  const limit = PLAN_LIMITS[sub.effective][feature];
+  const ref = db.collection("usage").doc(`${user.uid}_${khartoumDay()}`);
+  await db.runTransaction(async (tx) => {
+    const snap = await tx.get(ref);
+    const used = snap.exists ? snap.data()[feature] || 0 : 0;
+    if (used >= limit) {
+      const err = new Error(sub.effective === "free"
+        ? `وصلت حد ${FEATURE_AR[feature]} في الخطة المجانية (${limit}). رقّي إلى Pro لحدود أعلى بكثير.`
+        : `وصلت حد ${FEATURE_AR[feature]} اليوم (${limit}). يتجدد الحد غداً.`);
+      err.planLimit = true; err.feature = feature;
+      throw err;
+    }
+    tx.set(ref, { [feature]: admin.firestore.FieldValue.increment(1), uid: user.uid, day: khartoumDay() }, { merge: true });
+  });
+}
+function planLimitReply(res, e) {
+  return res.status(402).json({ error: e.message, code: "plan_limit", feature: e.feature });
+}
+async function requireAdmin(req, res) {
+  let user;
+  try { user = await verifyUser(req); } catch (e) { res.status(401).json({ error: e.message }); return null; }
+  if (!isAdminUser(user)) { res.status(403).json({ error: "هذه اللوحة للمسؤول فقط" }); return null; }
+  return user;
 }
 
 const GEMINI_MODELS = {
@@ -1187,6 +1293,77 @@ async function callPollinations(prompt) {
 
 app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
 
+// Current user's plan + today's usage (drives the badge, pricing
+// modal and remaining-usage display in the client).
+app.get("/api/me", async (req, res) => {
+  let user;
+  try { user = await verifyUser(req); } catch (e) { return res.status(401).json({ error: e.message }); }
+  const sub = await getSubscription(user);
+  res.json({
+    email: user.email, plan: sub.plan, effectivePlan: sub.effective,
+    activatedAt: sub.activatedAt, expiresAt: sub.expiresAt,
+    isAdmin: isAdminUser(user), billingConfigured,
+    usage: await getUsage(user.uid), limits: PLAN_LIMITS[sub.effective],
+  });
+});
+
+// Admin activation panel API — admin email enforced here, not just UI.
+app.post("/api/admin/activate", async (req, res) => {
+  const adminUser = await requireAdmin(req, res);
+  if (!adminUser) return;
+  if (!billingConfigured) return res.status(503).json({ error: "خطوة إعداد واحدة متبقية: أضف FIREBASE_SERVICE_ACCOUNT_JSON في Render أولاً" });
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  const months = [1, 3, 12].includes(Number(req.body?.months)) ? Number(req.body.months) : 0;
+  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email) || !months) return res.status(400).json({ error: "اكتب بريد العميل واختر المدة" });
+  try {
+    const ref = db.collection("subscriptions").doc(email);
+    const snap = await ref.get();
+    const now = new Date();
+    let base = now, activatedAt = now;
+    if (snap.exists) {
+      const d = snap.data();
+      const exp = d.expiresAt?.toDate ? d.expiresAt.toDate() : null;
+      const act = d.activatedAt?.toDate ? d.activatedAt.toDate() : null;
+      // Renewal while still active extends from current expiry —
+      // no paid days are lost. Expired/new starts from today.
+      if (exp && exp.getTime() > now.getTime()) { base = exp; activatedAt = act || now; }
+    }
+    const expiresAt = addMonths(base, months);
+    await ref.set({ email, plan: "pro", months, activatedAt, expiresAt, activatedBy: adminUser.email, updatedAt: now }, { merge: true });
+    planCache.delete(email);
+    res.json({ ok: true, email, activatedAt: activatedAt.toISOString(), expiresAt: expiresAt.toISOString() });
+  } catch (e) { console.error("admin activate failed", e.message); res.status(500).json({ error: "تعذّر التفعيل — حاول مرة أخرى" }); }
+});
+app.get("/api/admin/subscriptions", async (req, res) => {
+  const adminUser = await requireAdmin(req, res);
+  if (!adminUser) return;
+  if (!billingConfigured) return res.json({ billingConfigured: false, subscriptions: [] });
+  try {
+    const snap = await db.collection("subscriptions").get();
+    const list = snap.docs.map((doc) => {
+      const d = doc.data();
+      const exp = d.expiresAt?.toDate ? d.expiresAt.toDate() : null;
+      const act = d.activatedAt?.toDate ? d.activatedAt.toDate() : null;
+      return { email: d.email || doc.id, plan: d.plan || "free", months: d.months || null,
+        activatedAt: act ? act.toISOString() : null, expiresAt: exp ? exp.toISOString() : null,
+        active: d.plan === "pro" && !!exp && exp.getTime() > Date.now() };
+    }).sort((a, b) => String(b.expiresAt).localeCompare(String(a.expiresAt)));
+    res.json({ billingConfigured: true, subscriptions: list });
+  } catch (e) { console.error("admin list failed", e.message); res.status(500).json({ error: "تعذّر جلب الاشتراكات" }); }
+});
+app.post("/api/admin/deactivate", async (req, res) => {
+  const adminUser = await requireAdmin(req, res);
+  if (!adminUser) return;
+  if (!billingConfigured) return res.status(503).json({ error: "خطوة إعداد واحدة متبقية: أضف FIREBASE_SERVICE_ACCOUNT_JSON في Render أولاً" });
+  const email = String(req.body?.email || "").trim().toLowerCase();
+  if (!email) return res.status(400).json({ error: "اكتب بريد العميل" });
+  try {
+    await db.collection("subscriptions").doc(email).set({ plan: "free", expiresAt: new Date(), updatedAt: new Date() }, { merge: true });
+    planCache.delete(email);
+    res.json({ ok: true, email });
+  } catch (e) { console.error("admin deactivate failed", e.message); res.status(500).json({ error: "تعذّر الإلغاء — حاول مرة أخرى" }); }
+});
+
 // Streaming chat: the reply is sent word by word (SSE) so the user sees
 // the answer start in about a second instead of waiting for the whole
 // reply. Requests are classified and routed (see Smart routing above):
@@ -1194,9 +1371,10 @@ app.get("/health", (_req, res) => res.json({ ok: true, app: "HAYYAN AI" }));
 // full document, and a self-review pass for code/math answers.
 app.post("/api/chat-stream", async (req, res) => {
   res.on("error", () => {});
-  let uid;
+  let user, uid;
   try {
-    uid = await verifyUid(req);
+    user = await verifyUser(req);
+    uid = user.uid;
   } catch (e) {
     return res.status(401).json({ error: e.message });
   }
@@ -1205,6 +1383,9 @@ app.post("/api/chat-stream", async (req, res) => {
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: "لا توجد رسائل" });
     }
+    const sub = await getSubscription(user);
+    try { await checkAndCount(user, sub, "chat"); }
+    catch (e) { if (e.planLimit) return planLimitReply(res, e); throw e; }
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -1218,6 +1399,7 @@ app.post("/api/chat-stream", async (req, res) => {
     };
     try {
       const cls = classifyRequest(messages);
+      if (sub.effective === "free") { cls.search = false; cls.review = false; }
       const cKey = cacheKeyFor(uid, messages, cls);
       const cached = cacheLookup(cKey);
       if (cached) {
@@ -1316,12 +1498,16 @@ app.post("/api/chat", async (req, res) => {
   try {
     // 1) Verify Firebase ID token (skip only when Firebase is not configured,
     //    so the server can still be smoke-tested; production must set it).
-    const uid = await verifyUid(req);
+    const user = await verifyUser(req);
+    const uid = user.uid;
 
     const { model = "gemini-2.5-flash", messages = [] } = req.body || {};
     if (!Array.isArray(messages) || messages.length === 0) {
       return res.status(400).json({ error: "لا توجد رسائل" });
     }
+    const sub = await getSubscription(user);
+    try { await checkAndCount(user, sub, "chat"); }
+    catch (e) { if (e.planLimit) return planLimitReply(res, e); throw e; }
 
     let result;
     // Auto mode (the only mode the UI uses): try the models in order,
@@ -1384,11 +1570,15 @@ app.post("/api/chat", async (req, res) => {
 // Arabic message instead of garbage.
 app.post("/api/extract", async (req, res) => {
   try {
-    const uid = await verifyUid(req);
+    const user = await verifyUser(req);
+    const uid = user.uid;
     const { name = "", mimeType = "", data } = req.body || {};
     if (!data || typeof data !== "string") return res.status(400).json({ error: "لم يصل أي ملف" });
     const buffer = Buffer.from(data, "base64");
     if (buffer.length > 10 * 1024 * 1024) return res.status(400).json({ error: "الملف كبير جداً — الحد 10 ميغابايت" });
+    const sub = await getSubscription(user);
+    try { await checkAndCount(user, sub, "files"); }
+    catch (e) { if (e.planLimit) return planLimitReply(res, e); throw e; }
     const lower = String(name).toLowerCase();
     let out;
     if (lower.endsWith(".pdf") || mimeType === "application/pdf") {
@@ -1423,11 +1613,15 @@ app.post("/api/extract", async (req, res) => {
 // for editing }. Returns { image: data URL, model, text? }.
 app.post("/api/image", async (req, res) => {
   try {
-    const uid = await verifyUid(req);
+    const user = await verifyUser(req);
+    const uid = user.uid;
     const { message = "", image = null } = req.body || {};
     const prompt = String(message || "").trim();
     if (!prompt) return res.status(400).json({ error: "اكتب وصفاً للصورة التي تريدها" });
     if (prompt.length > 2000) return res.status(400).json({ error: "وصف الصورة طويل جداً" });
+    const sub = await getSubscription(user);
+    try { await checkAndCount(user, sub, "images"); }
+    catch (e) { if (e.planLimit) return planLimitReply(res, e); throw e; }
     if (!GEMINI_KEYS.length) return res.status(500).json({ error: "لم تُضبط مفاتيح Gemini في Render" });
     const out = await generateImage(prompt, image);
     console.log("image", out.model, "uid", uid);

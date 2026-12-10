@@ -20,6 +20,20 @@ type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
 type Msg = { role: "user" | "assistant"; parts: Part[]; text: string; image?: string; attachment?: { kind: "doc" | "file"; name: string } };
 type Doc = { name: string; text: string };
 type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number; doc?: Doc };
+type MeInfo = { email: string; plan: "free" | "pro"; effectivePlan: "free" | "pro"; activatedAt: string | null; expiresAt: string | null; isAdmin: boolean; billingConfigured: boolean; usage: { chat: number; files: number; images: number }; limits: { chat: number; files: number; images: number } };
+type SubRow = { email: string; plan: string; months: number | null; activatedAt: string | null; expiresAt: string | null; active: boolean };
+const ADMIN_EMAIL = "hyyanmohamed55@gmail.com";
+const PRO_FEATURES = ["حدود يومية عالية: 500 رسالة و50 ملفاً و20 صورة", "أقوى النماذج مع مراجعة الكود والرياضيات", "بحث الويب للأخبار والأسعار والمعلومات الحديثة", "إنشاء الصور وتعديلها", "شارة Pro على حسابك"];
+const PLANS = [
+  { id: "free", name: "المجاني", price: "0", unit: "جنيه", months: 0, badge: "", features: ["محادثة ذكية بالعربية واللهجة السودانية", "25 رسالة يومياً", "رفع ملفين يومياً", "إنشاء صورة واحدة يومياً", "ذاكرة شخصية وحفظ الدردشات"] },
+  { id: "pro1", name: "Pro — شهر", price: "10,000", unit: "جنيه / شهر", months: 1, badge: "", features: PRO_FEATURES },
+  { id: "pro3", name: "Pro — 3 شهور", price: "20,000", unit: "جنيه / 3 شهور", months: 3, badge: "الأكثر توفيراً — وفّر 10,000", features: PRO_FEATURES },
+  { id: "pro12", name: "Pro — سنة", price: "60,000", unit: "جنيه / سنة", months: 12, badge: "أفضل قيمة — 5,000 شهرياً، وفّر 50%", features: PRO_FEATURES },
+];
+function fmtDate(iso: string | null) {
+  if (!iso) return "";
+  try { return new Intl.DateTimeFormat("ar-EG", { day: "numeric", month: "long", year: "numeric" }).format(new Date(iso)); } catch { return iso.slice(0, 10); }
+}
 
 function uid() {
   return Math.random().toString(36).slice(2) + Date.now().toString(36);
@@ -254,6 +268,15 @@ export default function App() {
   // Bumps on every new pick / removal so a late async read from an
   // abandoned file can never re-add an attachment the user removed.
   const attachSeq = useRef(0);
+  const [me, setMe] = useState<MeInfo | null>(null);
+  const [pricingOpen, setPricingOpen] = useState(false);
+  const [pricingMsg, setPricingMsg] = useState("");
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [subs, setSubs] = useState<SubRow[]>([]);
+  const [adminEmail, setAdminEmail] = useState("");
+  const [adminMonths, setAdminMonths] = useState(1);
+  const [adminMsg, setAdminMsg] = useState("");
+  const [adminBusy, setAdminBusy] = useState(false);
   const [toast, setToast] = useState("");
   const toastTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -325,6 +348,55 @@ export default function App() {
     return currentUser.getIdToken();
   }
 
+  async function fetchMe() {
+    try {
+      const token = await getToken();
+      const res = await fetch(`${API_URL}/api/me`, { headers: { Authorization: `Bearer ${token}` } });
+      if (res.ok) setMe(await res.json());
+    } catch { /* plan display is best-effort; chat never depends on it */ }
+  }
+  useEffect(() => { if (user) void fetchMe(); /* eslint-disable-next-line */ }, [user?.uid]);
+  function openPricing(msg = "") { setPricingMsg(msg); setPricingOpen(true); setDrawer(false); void fetchMe(); }
+  function handlePlanLimit(data: any): boolean {
+    if (data?.code === "plan_limit") { openPricing(data.error || ""); void fetchMe(); return true; }
+    return false;
+  }
+  const isAdmin = !!me?.isAdmin || (user?.email || "").toLowerCase() === ADMIN_EMAIL;
+  function planWhatsApp(plan: (typeof PLANS)[number]) {
+    const text = `السلام عليكم، أريد تفعيل باقة ${plan.name} في HAYYAN AI بسعر ${plan.price} جنيه.\nالاسم: ${user?.displayName || ""}\nالإيميل: ${user?.email || ""}`;
+    return `https://wa.me/249927309195?text=${encodeURIComponent(text)}`;
+  }
+  async function loadSubs() {
+    try {
+      const token = await getToken();
+      const res = await fetch(`${API_URL}/api/admin/subscriptions`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json().catch(() => ({} as any));
+      if (res.ok) setSubs(Array.isArray(data.subscriptions) ? data.subscriptions : []);
+    } catch { /* list is best-effort */ }
+  }
+  async function adminActivate() {
+    if (adminBusy) return;
+    setAdminBusy(true); setAdminMsg("");
+    try {
+      const token = await getToken();
+      const res = await fetch(`${API_URL}/api/admin/activate`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ email: adminEmail.trim(), months: adminMonths }) });
+      const data = await res.json().catch(() => ({} as any));
+      if (!res.ok) throw new Error(data.error || "تعذر التفعيل");
+      setAdminMsg(`تم تفعيل ${data.email} — من ${fmtDate(data.activatedAt)} إلى ${fmtDate(data.expiresAt)}`);
+      setAdminEmail("");
+      await loadSubs(); void fetchMe();
+    } catch (e: any) { setAdminMsg(e.message || "تعذر التفعيل"); }
+    finally { setAdminBusy(false); }
+  }
+  async function adminDeactivate(email: string) {
+    if (!confirm(`إلغاء اشتراك ${email}؟`)) return;
+    try {
+      const token = await getToken();
+      await fetch(`${API_URL}/api/admin/deactivate`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ email }) });
+      await loadSubs();
+    } catch { /* ignore */ }
+  }
+
   async function handleFile(file: File) {
     const seq = ++attachSeq.current;
     setAttachName(file.name);
@@ -359,7 +431,7 @@ export default function App() {
           });
           const data = await res.json().catch(() => ({} as any));
           if (seq !== attachSeq.current) return;
-          if (!res.ok) throw new Error(data.error || "تعذّر قراءة الملف");
+          if (!res.ok) { handlePlanLimit(data); throw new Error(data.error || "تعذّر قراءة الملف"); }
           if (data.empty) {
             setError("الملف ما فيه نص قابل للقراءة — ممكن يكون صور مسحوبة (سكانر).");
             setAttachName("");
@@ -544,12 +616,16 @@ export default function App() {
         }
         if (!res.ok) {
           const data = await res.json().catch(() => ({} as any));
-          throw new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
+          handlePlanLimit(data);
+          const err: any = new Error(data.error || "تعذّر الوصول للذكاء الاصطناعي");
+          err.noRetry = true;
+          throw err;
         }
         lastFetchError = null;
         break;
       } catch (e: any) {
         lastFetchError = e;
+        if (e.noRetry) throw e;
         if (e.name === "AbortError") throw new Error("تأخر الرد أكثر من المتوقع، حاول مرة أخرى");
         if (attempt < 2) await new Promise((r) => setTimeout(r, 3000));
       }
@@ -624,7 +700,7 @@ export default function App() {
         signal: controller.signal,
       });
       const data = await res.json().catch(() => ({} as any));
-      if (!res.ok) throw new Error(data.error || "تعذّر إنشاء الصورة");
+      if (!res.ok) { handlePlanLimit(data); throw new Error(data.error || "تعذّر إنشاء الصورة"); }
       const imgMsg: Msg = {
         role: "assistant",
         parts: [{ text: data.text || "" }],
@@ -938,6 +1014,17 @@ export default function App() {
           <button className="btn-ghost" onClick={() => setDrawer(false)}>✕</button>
         </div>
         <button className="btn drawer-new" onClick={newChat}>+ محادثة جديدة</button>
+        <div className="plan-card">
+          <div className="plan-card-top">
+            <span className={`plan-badge ${me?.plan === "pro" ? "pro" : ""}`}>{me?.plan === "pro" ? "Pro" : "المجاني"}</span>
+            {me?.plan === "pro" && me.expiresAt && <span className="plan-expiry">ينتهي {fmtDate(me.expiresAt)}</span>}
+          </div>
+          {me && me.plan === "free" && me.billingConfigured && (
+            <p className="plan-usage">رسائل اليوم: {me.usage.chat}/{me.limits.chat} — ملفات: {me.usage.files}/{me.limits.files} — صور: {me.usage.images}/{me.limits.images}</p>
+          )}
+          <button className="btn plan-upgrade" onClick={() => openPricing()}>{me?.plan === "pro" ? "باقات الاشتراك" : "الترقية إلى Pro"}</button>
+          {isAdmin && <button className="btn-ghost plan-admin-btn" onClick={() => { setAdminOpen(true); setDrawer(false); void loadSubs(); void fetchMe(); }}>لوحة تفعيل الاشتراكات</button>}
+        </div>
         <input className="drawer-search" placeholder="بحث في الدردشات…" value={search} onChange={(e) => setSearch(e.target.value)} />
         <div className="drawer-section">الدردشات</div>
         <div className="drawer-list">
@@ -1106,6 +1193,65 @@ export default function App() {
             </div>
           </div>
         </main>
+      )}
+
+      {pricingOpen && (
+        <div className="modal-backdrop" onClick={() => setPricingOpen(false)}>
+          <div className="modal pricing-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-top"><strong>باقات HAYYAN AI</strong><button className="btn-ghost" onClick={() => setPricingOpen(false)}>✕</button></div>
+            {pricingMsg && <p className="pricing-msg">{pricingMsg}</p>}
+            {me?.plan === "pro" && <p className="pricing-current">باقتك الحالية Pro — من {fmtDate(me.activatedAt)} إلى {fmtDate(me.expiresAt)}</p>}
+            <div className="pricing-grid">
+              {PLANS.map((plan) => {
+                const isCurrent = plan.months === 0 ? me?.plan !== "pro" : false;
+                return (
+                  <div key={plan.id} className={`pricing-card ${plan.months ? "paid" : ""} ${plan.id === "pro12" ? "best" : ""}`}>
+                    {plan.badge && <span className="pricing-badge">{plan.badge}</span>}
+                    <h3>{plan.name}</h3>
+                    <p className="pricing-price">{plan.price} <span>{plan.unit}</span></p>
+                    <ul>{plan.features.map((f) => <li key={f}>{f}</li>)}</ul>
+                    {plan.months === 0 ? (
+                      <button className="btn-ghost pricing-btn" disabled>{isCurrent ? "باقتك الحالية" : "الخطة المجانية"}</button>
+                    ) : (
+                      <a className="btn pricing-btn" href={planWhatsApp(plan)} target="_blank" rel="noopener noreferrer">فعّل عبر واتساب</a>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <p className="pricing-note">الدفع والتفعيل عبر واتساب: اختر الباقة وستصلنا رسالة جاهزة باسمك وإيميلك، ونفعّل حسابك بعد الدفع. مدة الاشتراك تبدأ من يوم التفعيل.</p>
+          </div>
+        </div>
+      )}
+
+      {adminOpen && isAdmin && (
+        <div className="modal-backdrop" onClick={() => setAdminOpen(false)}>
+          <div className="modal admin-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-top"><strong>لوحة تفعيل الاشتراكات</strong><button className="btn-ghost" onClick={() => setAdminOpen(false)}>✕</button></div>
+            {me && !me.billingConfigured && <p className="pricing-msg">خطوة إعداد واحدة متبقية: أضف FIREBASE_SERVICE_ACCOUNT_JSON في إعدادات Render، وبعدها تعمل اللوحة ويبدأ تطبيق الحدود تلقائياً. حتى ذلك الحين التطبيق يعمل للجميع بدون حدود.</p>}
+            <label className="admin-label">بريد العميل</label>
+            <input className="admin-input" type="email" dir="ltr" placeholder="customer@email.com" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} />
+            <label className="admin-label">المدة</label>
+            <select className="admin-input" value={adminMonths} onChange={(e) => setAdminMonths(Number(e.target.value))}>
+              <option value={1}>شهر — 10,000 جنيه</option>
+              <option value={3}>3 شهور — 20,000 جنيه</option>
+              <option value={12}>سنة — 60,000 جنيه</option>
+            </select>
+            <button className="btn pricing-btn" onClick={adminActivate} disabled={adminBusy || !adminEmail.trim()}>{adminBusy ? "جارٍ التفعيل…" : "تفعيل الاشتراك"}</button>
+            {adminMsg && <p className="admin-msg">{adminMsg}</p>}
+            <p className="settings-group-title">الاشتراكات ({subs.length})</p>
+            {subs.length === 0 && <p className="settings-note">لا توجد اشتراكات بعد.</p>}
+            {subs.map((sub) => (
+              <div key={sub.email} className="sub-row">
+                <div>
+                  <p className="sub-email" dir="ltr">{sub.email}</p>
+                  <p className="sub-meta">{sub.active ? "Pro فعّال" : "منتهي"} — من {fmtDate(sub.activatedAt)} إلى {fmtDate(sub.expiresAt)}</p>
+                </div>
+                {sub.active && <button className="btn-danger" onClick={() => adminDeactivate(sub.email)}>إلغاء</button>}
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

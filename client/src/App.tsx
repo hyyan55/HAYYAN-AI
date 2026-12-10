@@ -1001,7 +1001,7 @@ export default function App() {
   // ---------- CHAT (only after login) ----------
   return (
     <div className="app">
-      <header className="header">
+      <header className={`header ${me && me.plan === "free" && !isAdmin ? "has-pill" : ""}`}>
         <div className="header-start">
           <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
           {/* Small upgrade pill beside the hamburger, free users only.

@@ -1002,29 +1002,21 @@ export default function App() {
   return (
     <div className="app">
       <header className="header">
-        <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
+        <div className="header-start">
+          <button className="hamburger" onClick={() => setDrawer(true)} aria-label="القائمة">☰</button>
+          {/* Small upgrade pill beside the hamburger, free users only.
+              Rendered only after /api/me confirms the free plan, so
+              Pro and admin accounts never see it flash. */}
+          {me && me.plan === "free" && !isAdmin && (
+            <button className="upgrade-pill" onClick={() => openPricing()}>الترقية إلى PRO</button>
+          )}
+        </div>
         <strong className="brand">HAYYAN AI</strong>
         <button className="header-new" onClick={newChat} aria-label="دردشة جديدة">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           دردشة جديدة
         </button>
       </header>
-
-      {/* ChatGPT-style upgrade banner: persistent at the top for free
-          users only. Rendered only after /api/me confirms the free
-          plan, so Pro and admin accounts never see it flash. */}
-      {view === "chat" && me && me.plan === "free" && !isAdmin && (
-        <div className="upgrade-banner">
-          <div className="upgrade-banner-text">
-            <strong>أنت على الخطة المجانية</strong>
-            <span>
-              حدود أعلى للرسائل والملفات والصور وبحث الويب مع Pro
-              {me.billingConfigured && <> — رسائل اليوم: {me.usage.chat}/{me.limits.chat}</>}
-            </span>
-          </div>
-          <button className="upgrade-banner-btn" onClick={() => openPricing()}>الترقية إلى Pro</button>
-        </div>
-      )}
 
       {drawer && <div className="backdrop" onClick={() => setDrawer(false)} />}
       <aside className={`drawer ${drawer ? "open" : ""}`}>

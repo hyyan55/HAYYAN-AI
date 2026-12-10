@@ -20,7 +20,7 @@ type Part = { text?: string; inlineData?: { mimeType: string; data: string } };
 type Msg = { role: "user" | "assistant"; parts: Part[]; text: string; image?: string; attachment?: { kind: "doc" | "file"; name: string } };
 type Doc = { name: string; text: string };
 type Chat = { id: string; title: string; messages: Msg[]; updatedAt: number; doc?: Doc };
-type MeInfo = { email: string; plan: "free" | "pro"; effectivePlan: "free" | "pro"; activatedAt: string | null; expiresAt: string | null; isAdmin: boolean; billingConfigured: boolean; usage: { chat: number; files: number; images: number }; limits: { chat: number; files: number; images: number } };
+type MeInfo = { email: string; plan: "free" | "pro"; effectivePlan: "free" | "pro"; months: number | null; activatedAt: string | null; expiresAt: string | null; isAdmin: boolean; billingConfigured: boolean; usage: { chat: number; files: number; images: number }; limits: { chat: number; files: number; images: number } };
 type SubRow = { email: string; plan: string; months: number | null; activatedAt: string | null; expiresAt: string | null; active: boolean };
 const ADMIN_EMAIL = "hyyanmohamed55@gmail.com";
 const PRO_FEATURES = ["حدود يومية عالية: 500 رسالة و50 ملفاً و20 صورة", "أقوى النماذج مع مراجعة الكود والرياضيات", "بحث الويب للأخبار والأسعار والمعلومات الحديثة", "إنشاء الصور وتعديلها", "شارة Pro على حسابك"];
@@ -33,6 +33,35 @@ const PLANS = [
 function fmtDate(iso: string | null) {
   if (!iso) return "";
   try { return new Intl.DateTimeFormat("ar-EG", { day: "numeric", month: "long", year: "numeric" }).format(new Date(iso)); } catch { return iso.slice(0, 10); }
+}
+// Package duration label from the stored subscription months.
+function durationLabel(months: number | null) {
+  if (months === 1) return "شهر";
+  if (months === 3) return "3 شهور";
+  if (months === 12) return "سنة";
+  return "";
+}
+// Whole days left until expiry (today counts as a remaining day).
+function remainingDays(expiresAt: string | null) {
+  if (!expiresAt) return null;
+  const ms = new Date(expiresAt).getTime() - Date.now();
+  return Math.max(0, Math.ceil(ms / 86400000));
+}
+function daysLabel(n: number) {
+  const num = n.toLocaleString("ar-EG");
+  if (n === 0) return "ينتهي اليوم";
+  if (n === 1) return "يوم واحد";
+  if (n === 2) return "يومان";
+  if (n <= 10) return `${num} أيام`;
+  return `${num} يوماً`;
+}
+// Elapsed share of the subscription period, 0-100, for the progress bar.
+function elapsedPct(activatedAt: string | null, expiresAt: string | null) {
+  if (!activatedAt || !expiresAt) return null;
+  const start = new Date(activatedAt).getTime();
+  const end = new Date(expiresAt).getTime();
+  if (!(end > start)) return null;
+  return Math.min(100, Math.max(0, ((Date.now() - start) / (end - start)) * 100));
 }
 
 function uid() {
@@ -271,6 +300,7 @@ export default function App() {
   const [me, setMe] = useState<MeInfo | null>(null);
   const [pricingOpen, setPricingOpen] = useState(false);
   const [pricingMsg, setPricingMsg] = useState("");
+  const [showRenew, setShowRenew] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
   const [subs, setSubs] = useState<SubRow[]>([]);
   const [adminEmail, setAdminEmail] = useState("");
@@ -358,7 +388,7 @@ export default function App() {
   // Reset plan state on account change so a previous user's plan can
   // never flash (e.g. the free banner) before /api/me answers.
   useEffect(() => { setMe(null); if (user) void fetchMe(); /* eslint-disable-next-line */ }, [user?.uid]);
-  function openPricing(msg = "") { setPricingMsg(msg); setPricingOpen(true); setDrawer(false); void fetchMe(); }
+  function openPricing(msg = "") { setPricingMsg(msg); setShowRenew(false); setPricingOpen(true); setDrawer(false); void fetchMe(); }
   function handlePlanLimit(data: any): boolean {
     if (data?.code === "plan_limit") { openPricing(data.error || ""); void fetchMe(); return true; }
     return false;
@@ -1033,7 +1063,7 @@ export default function App() {
           {me && me.plan === "free" && me.billingConfigured && (
             <p className="plan-usage">رسائل اليوم: {me.usage.chat}/{me.limits.chat} — ملفات: {me.usage.files}/{me.limits.files} — صور: {me.usage.images}/{me.limits.images}</p>
           )}
-          <button className="btn plan-upgrade" onClick={() => openPricing()}>{me?.plan === "pro" ? "باقات الاشتراك" : "الترقية إلى Pro"}</button>
+          <button className="btn plan-upgrade" onClick={() => openPricing()}>{me?.plan === "pro" ? "اشتراكي الحالي" : "الترقية إلى Pro"}</button>
           {isAdmin && <button className="btn-ghost plan-admin-btn" onClick={() => { setAdminOpen(true); setDrawer(false); void loadSubs(); void fetchMe(); }}>لوحة تفعيل الاشتراكات</button>}
         </div>
         <input className="drawer-search" placeholder="بحث في الدردشات…" value={search} onChange={(e) => setSearch(e.target.value)} />
@@ -1209,11 +1239,38 @@ export default function App() {
       {pricingOpen && (
         <div className="modal-backdrop" onClick={() => setPricingOpen(false)}>
           <div className="modal pricing-modal" onClick={(e) => e.stopPropagation()}>
-            <div className="modal-top"><strong>باقات HAYYAN AI</strong><button className="btn-ghost" onClick={() => setPricingOpen(false)}>✕</button></div>
+            <div className="modal-top"><strong>{me?.plan === "pro" ? "اشتراكك الحالي" : "باقات HAYYAN AI"}</strong><button className="btn-ghost" onClick={() => setPricingOpen(false)}>✕</button></div>
             {pricingMsg && <p className="pricing-msg">{pricingMsg}</p>}
-            {me?.plan === "pro" && <p className="pricing-current">باقتك الحالية Pro — من {fmtDate(me.activatedAt)} إلى {fmtDate(me.expiresAt)}</p>}
+            {me?.plan === "pro" && (
+              <div className="sub-card">
+                <div className="sub-card-head">
+                  <div>
+                    <p className="sub-card-kicker">اشتراكك الحالي</p>
+                    <h3>{me.isAdmin ? "حساب المسؤول — Pro" : durationLabel(me.months) ? `Pro — ${durationLabel(me.months)}` : "Pro"}</h3>
+                  </div>
+                  <span className="sub-pro-badge">PRO</span>
+                </div>
+                {!me.isAdmin && me.expiresAt && (
+                  <>
+                    <div className="sub-rows">
+                      {me.activatedAt && <div className="sub-row-line"><span>تاريخ التفعيل</span><strong>{fmtDate(me.activatedAt)}</strong></div>}
+                      <div className="sub-row-line"><span>تاريخ الانتهاء</span><strong>{fmtDate(me.expiresAt)}</strong></div>
+                      <div className="sub-row-line"><span>المتبقي</span><strong className="sub-remaining">{daysLabel(remainingDays(me.expiresAt) ?? 0)}</strong></div>
+                    </div>
+                    {elapsedPct(me.activatedAt, me.expiresAt) !== null && (
+                      <div className="sub-progress" aria-hidden="true"><div className="sub-progress-fill" style={{ width: `${elapsedPct(me.activatedAt, me.expiresAt)}%` }} /></div>
+                    )}
+                  </>
+                )}
+                <ul className="sub-features">{PRO_FEATURES.map((f) => <li key={f}>{f}</li>)}</ul>
+              </div>
+            )}
+            {me?.plan === "pro" && !me.isAdmin && (
+              <button className="btn-ghost sub-renew-btn" onClick={() => setShowRenew((v) => !v)}>{showRenew ? "إخفاء باقات التجديد" : "تجديد أو تمديد الاشتراك"}</button>
+            )}
+            {(me?.plan !== "pro" || showRenew) && (
             <div className="pricing-grid">
-              {PLANS.map((plan) => {
+              {(me?.plan === "pro" ? PLANS.filter((plan) => plan.months > 0) : PLANS).map((plan) => {
                 const isCurrent = plan.months === 0 ? me?.plan !== "pro" : false;
                 return (
                   <div key={plan.id} className={`pricing-card ${plan.months ? "paid" : ""} ${plan.id === "pro12" ? "best" : ""}`}>
@@ -1230,7 +1287,12 @@ export default function App() {
                 );
               })}
             </div>
-            <p className="pricing-note">الدفع والتفعيل عبر واتساب: اختر الباقة وستصلنا رسالة جاهزة باسمك وإيميلك، ونفعّل حسابك بعد الدفع. مدة الاشتراك تبدأ من يوم التفعيل.</p>
+            )}
+            {(me?.plan !== "pro" || showRenew) && (
+              <p className="pricing-note">{me?.plan === "pro"
+                ? "التجديد يمتد من تاريخ انتهاء اشتراكك الحالي، فلا تخسر أي يوم مدفوع. الدفع والتفعيل عبر واتساب: اختر الباقة وستصلنا رسالة جاهزة باسمك وإيميلك."
+                : "الدفع والتفعيل عبر واتساب: اختر الباقة وستصلنا رسالة جاهزة باسمك وإيميلك، ونفعّل حسابك بعد الدفع. مدة الاشتراك تبدأ من يوم التفعيل."}</p>
+            )}
           </div>
         </div>
       )}

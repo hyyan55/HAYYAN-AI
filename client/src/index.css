@@ -742,7 +742,26 @@ input, textarea, select { font-family: inherit; }
 .modal-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
 .modal-top strong { font-size: 19px; font-weight: 800; color: #101d35; }
 .pricing-msg { background: #fff8e6; border: 1px solid #f0dfae; color: #7a5b12; border-radius: 12px; padding: 10px 12px; font-size: 14px; font-weight: 700; line-height: 1.7; }
-.pricing-current { background: #eaf2fe; border: 1px solid rgba(40,120,232,.35); color: #101d35; border-radius: 12px; padding: 10px 12px; font-size: 14px; font-weight: 700; }
+/* Post-activation subscription card: purchase cards stay hidden,
+   this shows the subscribed package instead. */
+.sub-card { background: linear-gradient(160deg, #16294d 0%, #101d35 55%, #0c1628 100%); border: 1px solid rgba(213,180,92,.55); border-radius: 18px; padding: 20px 18px 14px; color: #ffffff; box-shadow: 0 16px 40px rgba(16,29,53,.28); }
+.sub-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+.sub-card-kicker { margin: 0 0 4px; font-size: 12.5px; font-weight: 700; color: #d5b45c; letter-spacing: .2px; }
+.sub-card-head h3 { margin: 0; font-size: 24px; font-weight: 900; line-height: 1.35; }
+.sub-pro-badge { flex: none; background: rgba(213,180,92,.14); color: #d5b45c; border: 1px solid rgba(213,180,92,.65); font-size: 12px; font-weight: 900; letter-spacing: 1.5px; padding: 4px 12px; border-radius: 999px; }
+.sub-rows { border-top: 1px solid rgba(255,255,255,.14); }
+.sub-row-line { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 0; border-bottom: 1px solid rgba(255,255,255,.09); font-size: 14px; }
+.sub-row-line span { color: rgba(255,255,255,.68); font-weight: 600; }
+.sub-row-line strong { font-weight: 800; }
+.sub-remaining { color: #d5b45c; }
+.sub-progress { height: 6px; border-radius: 999px; background: rgba(255,255,255,.16); margin: 14px 0 4px; overflow: hidden; display: flex; }
+.sub-progress-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2878e8, #d5b45c); min-width: 6px; }
+.sub-features { list-style: none; margin: 10px 0 4px; padding: 0; }
+.sub-features li { position: relative; font-size: 13.5px; line-height: 1.75; color: rgba(255,255,255,.88); padding: 5px 22px 5px 0; border-bottom: 1px solid rgba(255,255,255,.09); }
+.sub-features li:last-child { border-bottom: 0; }
+.sub-features li::before { content: "✓"; position: absolute; right: 0; top: 5px; color: #d5b45c; font-weight: 900; }
+.sub-renew-btn { display: block; width: 100%; margin-top: 12px; padding: 11px 14px; font-weight: 800; color: #101d35; }
+.sub-card + .sub-renew-btn + .pricing-grid { margin-top: 14px; }
 .pricing-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 12px; }
 .pricing-card { position: relative; border: 1px solid #e6e9f0; border-radius: 16px; padding: 16px 14px; display: flex; flex-direction: column; background: #ffffff; }
 .pricing-card.paid { border-color: rgba(40,120,232,.45); }

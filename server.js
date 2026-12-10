@@ -120,11 +120,11 @@ function khartoumDay() {
 }
 const planCache = new Map(); // email -> {plan, expiresAt, activatedAt, at}
 async function getSubscription(user) {
-  if (isAdminUser(user)) return { plan: "pro", expiresAt: null, activatedAt: null, effective: "pro" };
-  if (!billingConfigured || !user.email) return { plan: "free", expiresAt: null, activatedAt: null, effective: "pro" };
+  if (isAdminUser(user)) return { plan: "pro", months: null, expiresAt: null, activatedAt: null, effective: "pro" };
+  if (!billingConfigured || !user.email) return { plan: "free", months: null, expiresAt: null, activatedAt: null, effective: "pro" };
   const hit = planCache.get(user.email);
   if (hit && Date.now() - hit.at < 60000) return hit.value;
-  let value = { plan: "free", expiresAt: null, activatedAt: null, effective: "free" };
+  let value = { plan: "free", months: null, expiresAt: null, activatedAt: null, effective: "free" };
   try {
     const snap = await db.collection("subscriptions").doc(user.email).get();
     if (snap.exists) {
@@ -132,9 +132,9 @@ async function getSubscription(user) {
       const exp = d.expiresAt?.toDate ? d.expiresAt.toDate() : d.expiresAt ? new Date(d.expiresAt) : null;
       const act = d.activatedAt?.toDate ? d.activatedAt.toDate() : d.activatedAt ? new Date(d.activatedAt) : null;
       if (d.plan === "pro" && exp && exp.getTime() > Date.now()) {
-        value = { plan: "pro", expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "pro" };
+        value = { plan: "pro", months: d.months || null, expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "pro" };
       } else if (exp) {
-        value = { plan: "free", expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "free" };
+        value = { plan: "free", months: d.months || null, expiresAt: exp.toISOString(), activatedAt: act ? act.toISOString() : null, effective: "free" };
       }
     }
   } catch (e) {
@@ -1301,7 +1301,7 @@ app.get("/api/me", async (req, res) => {
   const sub = await getSubscription(user);
   res.json({
     email: user.email, plan: sub.plan, effectivePlan: sub.effective,
-    activatedAt: sub.activatedAt, expiresAt: sub.expiresAt,
+    months: sub.months, activatedAt: sub.activatedAt, expiresAt: sub.expiresAt,
     isAdmin: isAdminUser(user), billingConfigured,
     usage: await getUsage(user.uid), limits: PLAN_LIMITS[sub.effective],
   });

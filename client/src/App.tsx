@@ -355,7 +355,9 @@ export default function App() {
       if (res.ok) setMe(await res.json());
     } catch { /* plan display is best-effort; chat never depends on it */ }
   }
-  useEffect(() => { if (user) void fetchMe(); /* eslint-disable-next-line */ }, [user?.uid]);
+  // Reset plan state on account change so a previous user's plan can
+  // never flash (e.g. the free banner) before /api/me answers.
+  useEffect(() => { setMe(null); if (user) void fetchMe(); /* eslint-disable-next-line */ }, [user?.uid]);
   function openPricing(msg = "") { setPricingMsg(msg); setPricingOpen(true); setDrawer(false); void fetchMe(); }
   function handlePlanLimit(data: any): boolean {
     if (data?.code === "plan_limit") { openPricing(data.error || ""); void fetchMe(); return true; }
@@ -794,6 +796,7 @@ export default function App() {
       setError(e.message || "تعذّر الوصول للذكاء الاصطناعي");
     } finally {
       setSending(false);
+      void fetchMe(); // keep the banner/drawer usage counts current
     }
   }
 
@@ -1006,6 +1009,22 @@ export default function App() {
           دردشة جديدة
         </button>
       </header>
+
+      {/* ChatGPT-style upgrade banner: persistent at the top for free
+          users only. Rendered only after /api/me confirms the free
+          plan, so Pro and admin accounts never see it flash. */}
+      {view === "chat" && me && me.plan === "free" && !isAdmin && (
+        <div className="upgrade-banner">
+          <div className="upgrade-banner-text">
+            <strong>أنت على الخطة المجانية</strong>
+            <span>
+              حدود أعلى للرسائل والملفات والصور وبحث الويب مع Pro
+              {me.billingConfigured && <> — رسائل اليوم: {me.usage.chat}/{me.limits.chat}</>}
+            </span>
+          </div>
+          <button className="upgrade-banner-btn" onClick={() => openPricing()}>الترقية إلى Pro</button>
+        </div>
+      )}
 
       {drawer && <div className="backdrop" onClick={() => setDrawer(false)} />}
       <aside className={`drawer ${drawer ? "open" : ""}`}>
